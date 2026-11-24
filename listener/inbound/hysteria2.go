@@ -14,6 +14,8 @@ type Hysteria2Option struct {
 	Users                 map[string]string `inbound:"users,omitempty"`
 	Obfs                  string            `inbound:"obfs,omitempty"`
 	ObfsPassword          string            `inbound:"obfs-password,omitempty"`
+	ObfsMinPacketSize     int               `inbound:"obfs-min-packet-size,omitempty"`
+	ObfsMaxPacketSize     int               `inbound:"obfs-max-packet-size,omitempty"`
 	Certificate           string            `inbound:"certificate"`
 	PrivateKey            string            `inbound:"private-key"`
 	ClientAuthType        string            `inbound:"client-auth-type,omitempty"`
@@ -49,6 +51,7 @@ type Hysteria2RealmOption struct {
 	// for ServerURL
 	SNI            string   `inbound:"sni,omitempty"`
 	SkipCertVerify bool     `inbound:"skip-cert-verify,omitempty"`
+	NameCertVerify string   `inbound:"name-cert-verify,omitempty"`
 	Fingerprint    string   `inbound:"fingerprint,omitempty"`
 	Certificate    string   `inbound:"certificate,omitempty"`
 	PrivateKey     string   `inbound:"private-key,omitempty"`
@@ -65,6 +68,7 @@ func (o Hysteria2RealmOption) Build() LC.Hysteria2RealmOption {
 		STUNServers:    o.STUNServers,
 		SNI:            o.SNI,
 		SkipCertVerify: o.SkipCertVerify,
+		NameCertVerify: o.NameCertVerify,
 		Fingerprint:    o.Fingerprint,
 		Certificate:    o.Certificate,
 		PrivateKey:     o.PrivateKey,
@@ -98,6 +102,8 @@ func NewHysteria2(options *Hysteria2Option) (*Hysteria2, error) {
 			Users:                 options.Users,
 			Obfs:                  options.Obfs,
 			ObfsPassword:          options.ObfsPassword,
+			ObfsMinPacketSize:     options.ObfsMinPacketSize,
+			ObfsMaxPacketSize:     options.ObfsMaxPacketSize,
 			Certificate:           options.Certificate,
 			PrivateKey:            options.PrivateKey,
 			ClientAuthType:        options.ClientAuthType,
@@ -142,7 +148,7 @@ func (t *Hysteria2) Address() string {
 // Listen implements constant.InboundListener
 func (t *Hysteria2) Listen(tunnel C.Tunnel) error {
 	var err error
-	t.l, err = sing_hysteria2.New(t.ts, tunnel, t.Additions()...)
+	t.l, err = sing_hysteria2.New(t.ts, t.ListenConfig(), tunnel, t.Additions()...)
 	if err != nil {
 		return err
 	}

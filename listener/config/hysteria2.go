@@ -12,6 +12,8 @@ type Hysteria2Server struct {
 	Users                 map[string]string `yaml:"users" json:"users,omitempty"`
 	Obfs                  string            `yaml:"obfs" json:"obfs,omitempty"`
 	ObfsPassword          string            `yaml:"obfs-password" json:"obfs-password,omitempty"`
+	ObfsMinPacketSize     int               `yaml:"obfs-min-packet-size" json:"obfs-min-packet-size,omitempty"`
+	ObfsMaxPacketSize     int               `yaml:"obfs-max-packet-size" json:"obfs-max-packet-size,omitempty"`
 	Certificate           string            `yaml:"certificate" json:"certificate"`
 	PrivateKey            string            `yaml:"private-key" json:"private-key"`
 	ClientAuthType        string            `yaml:"client-auth-type" json:"client-auth-type,omitempty"`
@@ -47,6 +49,7 @@ type Hysteria2RealmOption struct {
 	// for ServerURL
 	SNI            string   `yaml:"sni" json:"sni,omitempty"`
 	SkipCertVerify bool     `yaml:"skip-cert-verify" json:"skip-cert-verify,omitempty"`
+	NameCertVerify string   `yaml:"name-cert-verify" json:"name-cert-verify,omitempty"`
 	Fingerprint    string   `yaml:"fingerprint" json:"fingerprint,omitempty"`
 	Certificate    string   `yaml:"certificate" json:"certificate,omitempty"`
 	PrivateKey     string   `yaml:"private-key" json:"private-key,omitempty"`

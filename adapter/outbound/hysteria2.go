@@ -38,26 +38,30 @@ type Hysteria2 struct {
 
 type Hysteria2Option struct {
 	BasicOption
-	Name           string     `proxy:"name"`
-	Server         string     `proxy:"server"`
-	Port           int        `proxy:"port,omitempty"`
-	Ports          string     `proxy:"ports,omitempty"`
-	HopInterval    string     `proxy:"hop-interval,omitempty"`
-	Up             string     `proxy:"up,omitempty"`
-	Down           string     `proxy:"down,omitempty"`
-	Password       string     `proxy:"password,omitempty"`
-	Obfs           string     `proxy:"obfs,omitempty"`
-	ObfsPassword   string     `proxy:"obfs-password,omitempty"`
-	SNI            string     `proxy:"sni,omitempty"`
-	ECHOpts        ECHOptions `proxy:"ech-opts,omitempty"`
-	SkipCertVerify bool       `proxy:"skip-cert-verify,omitempty"`
-	Fingerprint    string     `proxy:"fingerprint,omitempty"`
-	Certificate    string     `proxy:"certificate,omitempty"`
-	PrivateKey     string     `proxy:"private-key,omitempty"`
-	ALPN           []string   `proxy:"alpn,omitempty"`
-	CWND           int        `proxy:"cwnd,omitempty"`
-	BBRProfile     string     `proxy:"bbr-profile,omitempty"`
-	UdpMTU         int        `proxy:"udp-mtu,omitempty"`
+	Name              string     `proxy:"name"`
+	Server            string     `proxy:"server"`
+	Port              int        `proxy:"port,omitempty"`
+	Ports             string     `proxy:"ports,omitempty"`
+	HopInterval       string     `proxy:"hop-interval,omitempty"`
+	Up                string     `proxy:"up,omitempty"`
+	Down              string     `proxy:"down,omitempty"`
+	Password          string     `proxy:"password,omitempty"`
+	Obfs              string     `proxy:"obfs,omitempty"`
+	ObfsPassword      string     `proxy:"obfs-password,omitempty"`
+	ObfsMinPacketSize int        `proxy:"obfs-min-packet-size,omitempty"`
+	ObfsMaxPacketSize int        `proxy:"obfs-max-packet-size,omitempty"`
+	SNI               string     `proxy:"sni,omitempty"`
+	ECHOpts           ECHOptions `proxy:"ech-opts,omitempty"`
+	SkipCertVerify    bool       `proxy:"skip-cert-verify,omitempty"`
+	NameCertVerify    string     `proxy:"name-cert-verify,omitempty"`
+	Fingerprint       string     `proxy:"fingerprint,omitempty"`
+	Certificate       string     `proxy:"certificate,omitempty"`
+	PrivateKey        string     `proxy:"private-key,omitempty"`
+	ALPN              []string   `proxy:"alpn,omitempty"`
+	CWND              int        `proxy:"cwnd,omitempty"`
+	BBRProfile        string     `proxy:"bbr-profile,omitempty"`
+	UdpMTU            int        `proxy:"udp-mtu,omitempty"`
+	HandshakeTimeout  int        `proxy:"handshake-timeout,omitempty"`
 
 	RealmOpts Hysteria2RealmOption `proxy:"realm-opts,omitempty"`
 
@@ -78,6 +82,7 @@ type Hysteria2RealmOption struct {
 	// for ServerURL
 	SNI            string   `proxy:"sni,omitempty"`
 	SkipCertVerify bool     `proxy:"skip-cert-verify,omitempty"`
+	NameCertVerify string   `proxy:"name-cert-verify,omitempty"`
 	Fingerprint    string   `proxy:"fingerprint,omitempty"`
 	Certificate    string   `proxy:"certificate,omitempty"`
 	PrivateKey     string   `proxy:"private-key,omitempty"`
@@ -103,7 +108,7 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	if pc == nil {
 		return nil, errors.New("packetConn is nil")
 	}
-	return newPacketConn(N.NewThreadSafePacketConn(pc), h), nil
+	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
 }
 
 // Close implements C.ProxyAdapter
@@ -139,6 +144,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 
 	var salamanderPassword string
+	var geckoPassword string
+	var geckoMinPacketSize, geckoMaxPacketSize int
 	if len(option.Obfs) > 0 {
 		if option.ObfsPassword == "" {
 			return nil, errors.New("missing obfs password")
@@ -146,6 +153,10 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		switch option.Obfs {
 		case hysteria2.ObfsTypeSalamander:
 			salamanderPassword = option.ObfsPassword
+		case hysteria2.ObfsTypeGecko:
+			geckoPassword = option.ObfsPassword
+			geckoMinPacketSize = option.ObfsMinPacketSize
+			geckoMaxPacketSize = option.ObfsMaxPacketSize
 		default:
 			return nil, fmt.Errorf("unknown obfs type: %s", option.Obfs)
 		}
@@ -162,9 +173,10 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			InsecureSkipVerify: option.SkipCertVerify,
 			MinVersion:         tls.VersionTLS13,
 		},
-		Fingerprint: option.Fingerprint,
-		Certificate: option.Certificate,
-		PrivateKey:  option.PrivateKey,
+		Fingerprint:    option.Fingerprint,
+		NameCertVerify: option.NameCertVerify,
+		Certificate:    option.Certificate,
+		PrivateKey:     option.PrivateKey,
 	})
 	if err != nil {
 		return nil, err
@@ -196,9 +208,12 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	clientOptions := hysteria2.ClientOptions{
 		Context:            context.TODO(),
 		Logger:             log.SingLogger,
-		SendBPS:            StringToBps(option.Up),
-		ReceiveBPS:         StringToBps(option.Down),
+		SendBPS:            utils.StringToBps(option.Up),
+		ReceiveBPS:         utils.StringToBps(option.Down),
 		SalamanderPassword: salamanderPassword,
+		GeckoPassword:      geckoPassword,
+		GeckoMinPacketSize: geckoMinPacketSize,
+		GeckoMaxPacketSize: geckoMaxPacketSize,
 		Password:           option.Password,
 		TLSConfig:          tlsClientConfig,
 		QUICConfig:         quicConfig,
@@ -211,11 +226,12 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			if err != nil {
 				return nil, nil, err
 			}
-			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, early)
+			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
 		}),
 		SetBBRCongestion: func(quicConn *quic.Conn) {
 			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
 		},
+		HandshakeTimeout: time.Duration(option.HandshakeTimeout) * time.Second,
 	}
 
 	var serverPorts []uint16
@@ -258,9 +274,10 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 				InsecureSkipVerify: option.RealmOpts.SkipCertVerify,
 				NextProtos:         option.RealmOpts.ALPN,
 			},
-			Fingerprint: option.RealmOpts.Fingerprint,
-			Certificate: option.RealmOpts.Certificate,
-			PrivateKey:  option.RealmOpts.PrivateKey,
+			Fingerprint:    option.RealmOpts.Fingerprint,
+			NameCertVerify: option.RealmOpts.NameCertVerify,
+			Certificate:    option.RealmOpts.Certificate,
+			PrivateKey:     option.RealmOpts.PrivateKey,
 		})
 		if err != nil {
 			return nil, err
@@ -286,7 +303,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 				if ipv4 && !ipv6 {
 					return resolver.LookupIPv4WithResolver(ctx, host, resolver.ProxyServerHostResolver)
 				} else if ipv6 && !ipv4 {
-					return resolver.LookupIPv4WithResolver(ctx, host, resolver.ProxyServerHostResolver)
+					return resolver.LookupIPv6WithResolver(ctx, host, resolver.ProxyServerHostResolver)
 				}
 				return resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver)
 			},

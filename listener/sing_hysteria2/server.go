@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
-	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/sockopt"
+	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -40,7 +40,7 @@ type Listener struct {
 	services     []*hysteria2.Service[string]
 }
 
-func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
+func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
 	var sl *Listener
 	var err error
 	if len(additions) == 0 {
@@ -100,6 +100,8 @@ func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Additi
 	}
 
 	var salamanderPassword string
+	var geckoPassword string
+	var geckoMinPacketSize, geckoMaxPacketSize int
 	if len(config.Obfs) > 0 {
 		if config.ObfsPassword == "" {
 			return nil, errors.New("missing obfs password")
@@ -107,6 +109,10 @@ func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Additi
 		switch config.Obfs {
 		case hysteria2.ObfsTypeSalamander:
 			salamanderPassword = config.ObfsPassword
+		case hysteria2.ObfsTypeGecko:
+			geckoPassword = config.ObfsPassword
+			geckoMinPacketSize = config.ObfsMinPacketSize
+			geckoMaxPacketSize = config.ObfsMaxPacketSize
 		default:
 			return nil, fmt.Errorf("unknown obfs type: %s", config.Obfs)
 		}
@@ -157,9 +163,10 @@ func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Additi
 				InsecureSkipVerify: config.RealmOpts.SkipCertVerify,
 				NextProtos:         config.RealmOpts.ALPN,
 			},
-			Fingerprint: config.RealmOpts.Fingerprint,
-			Certificate: config.RealmOpts.Certificate,
-			PrivateKey:  config.RealmOpts.PrivateKey,
+			Fingerprint:    config.RealmOpts.Fingerprint,
+			NameCertVerify: config.RealmOpts.NameCertVerify,
+			Certificate:    config.RealmOpts.Certificate,
+			PrivateKey:     config.RealmOpts.PrivateKey,
 		})
 		if err != nil {
 			return nil, err
@@ -185,7 +192,7 @@ func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Additi
 				if ipv4 && !ipv6 {
 					return resolver.LookupIPv4WithResolver(ctx, host, resolver.ProxyServerHostResolver)
 				} else if ipv6 && !ipv4 {
-					return resolver.LookupIPv4WithResolver(ctx, host, resolver.ProxyServerHostResolver)
+					return resolver.LookupIPv6WithResolver(ctx, host, resolver.ProxyServerHostResolver)
 				}
 				return resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver)
 			},
@@ -209,9 +216,12 @@ func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Additi
 	service, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
 		Context:               context.Background(),
 		Logger:                log.SingLogger,
-		SendBPS:               outbound.StringToBps(config.Up),
-		ReceiveBPS:            outbound.StringToBps(config.Down),
+		SendBPS:               utils.StringToBps(config.Up),
+		ReceiveBPS:            utils.StringToBps(config.Down),
 		SalamanderPassword:    salamanderPassword,
+		GeckoPassword:         geckoPassword,
+		GeckoMinPacketSize:    geckoMinPacketSize,
+		GeckoMaxPacketSize:    geckoMaxPacketSize,
 		TLSConfig:             tlsConfig,
 		QUICConfig:            quicConfig,
 		IgnoreClientBandwidth: config.IgnoreClientBandwidth,
@@ -241,7 +251,7 @@ func New(config LC.Hysteria2Server, tunnel C.Tunnel, additions ...inbound.Additi
 		_service := *service
 		service := &_service // make a copy
 
-		ul, err := inbound.ListenPacket("udp", addr)
+		ul, err := lc.ListenPacket(context.Background(), "udp", addr)
 		if err != nil {
 			return nil, err
 		}
