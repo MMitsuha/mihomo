@@ -14,6 +14,8 @@ import (
 
 func TestRewriteUsesOriginalMatchPositions(t *testing.T) {
 	for _, tc := range []struct{ pattern, input, replacement, want string }{
+		{"", "a", "-", "-a-"},
+		{" x ", "a x b", "", "ab"},
 		{"(?<=tag )猫", "猫 tag 猫", "dog", "猫 tag dog"},
 		{"x", "xx", "xy", "xyxy"},
 		{"(?=b)", "ab", "x", "axb"},

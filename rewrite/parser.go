@@ -1,6 +1,7 @@
 package rewrite
 
 import (
+	"fmt"
 	"strings"
 
 	regexp "github.com/dlclark/regexp2"
@@ -8,10 +9,33 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 )
 
+// CompileRulePattern compiles an explicit URL or replacement match pattern.
+func CompileRulePattern(pattern string) (*regexp.Regexp, error) {
+	return regexp.Compile(pattern, regexp.None)
+}
+
+// ParseRewriteRules keeps the profile order within each request and response list.
+func ParseRewriteRules(lines []RawMitmRule) (*RewriteRules, error) {
+	rules := &RewriteRules{}
+	for idx, line := range lines {
+		rule, err := ParseRewrite(line)
+		if err != nil {
+			return nil, fmt.Errorf("mitm.rules[%d].%w", idx, err)
+		}
+		switch rule.RuleType() {
+		case C.MitmResponseHeader, C.MitmResponseBody:
+			rules.response = append(rules.response, rule)
+		default:
+			rules.request = append(rules.request, rule)
+		}
+	}
+	return rules, nil
+}
+
 func ParseRewrite(line RawMitmRule) (C.Rewrite, error) {
-	urlRegx, err := regexp.Compile(strings.TrimSpace(line.Url), regexp.None)
+	urlRegx, err := CompileRulePattern(strings.TrimSpace(line.Url))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("url: %w", err)
 	}
 
 	var (
@@ -22,28 +46,16 @@ func ParseRewrite(line RawMitmRule) (C.Rewrite, error) {
 	switch line.Action {
 	case C.Mitm302, C.Mitm307:
 		rulePayload = line.New
-	case C.MitmRequestHeader, C.MitmResponseHeader:
-		old := `[^\r\n]+`
+	case C.MitmRequestHeader, C.MitmResponseHeader, C.MitmRequestBody, C.MitmResponseBody:
 		if line.Old != nil {
-			old = *line.Old
-		}
-
-		ruleRegx, err = regexp.Compile(old, regexp.None)
-		if err != nil {
-			return nil, err
-		}
-		rulePayload = line.New
-	case C.MitmRequestBody, C.MitmResponseBody:
-		old := `\A.*\z`
-		options := regexp.RegexOptions(regexp.Singleline)
-		if line.Old != nil {
-			old = *line.Old
-			options = regexp.None
-		}
-
-		ruleRegx, err = regexp.Compile(old, options)
-		if err != nil {
-			return nil, err
+			ruleRegx, err = CompileRulePattern(*line.Old)
+			if err != nil {
+				return nil, fmt.Errorf("old: %w", err)
+			}
+		} else if line.Action == C.MitmRequestBody || line.Action == C.MitmResponseBody {
+			ruleRegx = regexp.MustCompile(`\A.*\z`, regexp.Singleline)
+		} else {
+			ruleRegx = regexp.MustCompile(`[^\r\n]+`, regexp.None)
 		}
 		rulePayload = line.New
 	}

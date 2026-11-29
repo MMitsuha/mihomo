@@ -1,10 +1,64 @@
 package config
 
 import (
+	"strings"
 	"testing"
 
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/rewrite"
+	"golang.org/x/exp/slices"
 )
+
+func TestParseMitmRuleErrorField(t *testing.T) {
+	bad := "["
+	for _, tc := range []struct {
+		field string
+		rule  rewrite.RawMitmRule
+	}{
+		{"url", rewrite.RawMitmRule{Action: C.MitmReject, Url: bad}},
+		{"old", rewrite.RawMitmRule{Action: C.MitmRequestHeader, Old: &bad}},
+		{"old", rewrite.RawMitmRule{Action: C.MitmResponseBody, Old: &bad}},
+	} {
+		t.Run(tc.rule.Action.String(), func(t *testing.T) {
+			raw := RawMitm{Rules: []rewrite.RawMitmRule{{Action: C.MitmResponseHeader}, tc.rule}}
+			cfg, err := parseMitm(raw, nil)
+			if cfg != nil || err == nil || !strings.Contains(err.Error(), "mitm.rules[1]."+tc.field) || !strings.Contains(err.Error(), "unterminated") {
+				t.Fatalf("expected indexed %s field and regex syntax error, got config=%v error=%v", tc.field, cfg, err)
+			}
+		})
+	}
+}
+
+func TestParseMitmKeepsRuleOrderWithinEachPhase(t *testing.T) {
+	raw, err := UnmarshalRawConfig([]byte(`
+mitm:
+  rules:
+    - {url: ' A ', action: request-header}
+    - {url: B, action: response-body}
+    - {url: C, action: reject, old: '['}
+    - {url: D, action: response-header}
+    - {url: '', action: '307', new: ''}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseMitm(raw.Mitm, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request, response []string
+	cfg.Rules.SearchInRequest(func(rule C.Rewrite) bool {
+		request = append(request, rule.URLRegx().String())
+		return false
+	})
+	cfg.Rules.SearchInResponse(func(rule C.Rewrite) bool {
+		response = append(response, rule.URLRegx().String())
+		return false
+	})
+	if !slices.Equal(request, []string{"A", "C", ""}) || !slices.Equal(response, []string{"B", "D"}) {
+		t.Fatalf("compiled request order %q, response order %q", request, response)
+	}
+}
 
 func TestParseMitmConfig(t *testing.T) {
 	raw, err := UnmarshalRawConfig([]byte(`

@@ -901,23 +901,9 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
 }
 
 func parseMitm(rawMitm RawMitm, ruleProviders map[string]P.RuleProvider) (*C.MitmConfig, error) {
-	var (
-		req []C.Rewrite
-		res []C.Rewrite
-	)
-
-	for idx, line := range rawMitm.Rules {
-		rule, err := rewrite.ParseRewrite(line)
-		if err != nil {
-			return nil, fmt.Errorf("mitm.rules[%d] parse failure: %w", idx, err)
-		}
-
-		switch rule.RuleType() {
-		case C.MitmResponseHeader, C.MitmResponseBody:
-			res = append(res, rule)
-		default:
-			req = append(req, rule)
-		}
+	rules, err := rewrite.ParseRewriteRules(rawMitm.Rules)
+	if err != nil {
+		return nil, err
 	}
 
 	domainMatchers, err := parseMitmDomain(rawMitm.Domain, ruleProviders)
@@ -929,7 +915,7 @@ func parseMitm(rawMitm RawMitm, ruleProviders map[string]P.RuleProvider) (*C.Mit
 		Enable:             rawMitm.Enable,
 		Domain:             rawMitm.Domain,
 		Ports:              rawMitm.Ports,
-		Rules:              rewrite.NewRewriteRules(req, res),
+		Rules:              rules,
 		DomainMatchers:     domainMatchers,
 		EncryptedSNIPolicy: rawMitm.EncryptedSNIPolicy,
 	}, nil
