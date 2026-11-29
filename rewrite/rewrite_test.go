@@ -3,9 +3,12 @@ package rewrite
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	C "github.com/metacubex/mihomo/constant"
 
@@ -65,6 +68,7 @@ func TestRewriteResponseBodyPreservesWireRepresentation(t *testing.T) {
 		{"unsupported", "br", "opaque bytes", "opaque bytes", "br"},
 		{"stacked", "gzip, br", "opaque bytes", "opaque bytes", "gzip, br"},
 		{"invalid gzip", "gzip", "invalid gzip data", "invalid gzip data", "gzip"},
+		{"truncated gzip", "gzip", compressed.String()[:compressed.Len()-1], compressed.String()[:compressed.Len()-1], "gzip"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := &http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.wire)), ContentLength: int64(len(tc.wire))}
@@ -79,6 +83,110 @@ func TestRewriteResponseBodyPreservesWireRepresentation(t *testing.T) {
 				t.Errorf("body %q, coding %q, length %d, error %v", got, res.Header.Get("Content-Encoding"), res.ContentLength, err)
 			}
 		})
+	}
+}
+
+type countedBody struct {
+	io.Reader
+	closes int
+}
+
+func (b *countedBody) Close() error {
+	b.closes++
+	return nil
+}
+
+func TestRewriteBodyReadFailureCleanup(t *testing.T) {
+	readError := errors.New("input stopped")
+	for _, tc := range []struct {
+		name string
+		tail io.Reader
+		want error
+	}{
+		{"read error", iotest.ErrReader(readError), readError},
+		{"short body", strings.NewReader(""), io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := &countedBody{Reader: io.MultiReader(strings.NewReader("prefix"), tc.tail)}
+			req := &http.Request{Body: source, ContentLength: 10, Header: http.Header{"Content-Type": {"text/plain"}}}
+			rule, err := ParseRewrite(RawMitmRule{Action: C.MitmRequestBody, New: "after"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed, err := rewriteRequestBody(req, rule)
+			if changed || !errors.Is(err, tc.want) {
+				t.Fatalf("changed %t, error %v", changed, err)
+			}
+			_ = req.Body.Close()
+			if source.closes != 1 {
+				t.Errorf("source closed %d times", source.closes)
+			}
+		})
+	}
+}
+
+func TestRewriteResponseAtDecodedLimit(t *testing.T) {
+	data := strings.Repeat("x", maxRewriteBodySize)
+	var encoded bytes.Buffer
+	gz := gzip.NewWriter(&encoded)
+	if _, err := io.WriteString(gz, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rule, err := ParseRewrite(RawMitmRule{Action: C.MitmResponseBody, New: "short"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ coding, wire string }{
+		{"identity", data},
+		{"gzip", encoded.String()},
+	} {
+		t.Run(tc.coding, func(t *testing.T) {
+			res := &http.Response{Body: io.NopCloser(strings.NewReader(tc.wire)), ContentLength: -1, Header: http.Header{"Content-Type": {"text/plain"}, "Content-Encoding": {tc.coding}}}
+			changed, err := rewriteResponseBody(res, rule)
+			if !changed || err != nil {
+				t.Fatalf("changed %t, error %v", changed, err)
+			}
+			defer res.Body.Close()
+			body, err := io.ReadAll(res.Body)
+			if string(body) != "short" || err != nil {
+				t.Errorf("rewritten body length %d, error %v", len(body), err)
+			}
+		})
+	}
+}
+
+func TestUnchangedGzipPreservesFraming(t *testing.T) {
+	var wire bytes.Buffer
+	gz := gzip.NewWriter(&wire)
+	if _, err := io.WriteString(gz, "unchanged"); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pattern := "absent"
+	rule, err := ParseRewrite(RawMitmRule{Action: C.MitmResponseBody, Old: &pattern, New: "after"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := &http.Response{
+		Body: io.NopCloser(bytes.NewReader(wire.Bytes())), ContentLength: -1,
+		Header:           http.Header{"Content-Type": {"text/plain"}, "Content-Encoding": {"GZip"}},
+		TransferEncoding: []string{"chunked"}, Trailer: http.Header{"X-Checksum": {"example"}},
+	}
+	header, trailer := res.Header.Clone(), res.Trailer.Clone()
+	changed, err := rewriteResponseBody(res, rule)
+	if err != nil || changed {
+		t.Fatalf("changed %t, error %v", changed, err)
+	}
+	defer res.Body.Close()
+	got, err := io.ReadAll(res.Body)
+	if err != nil || !bytes.Equal(got, wire.Bytes()) || !reflect.DeepEqual(res.Header, header) ||
+		res.ContentLength != -1 || !reflect.DeepEqual(res.TransferEncoding, []string{"chunked"}) || !reflect.DeepEqual(res.Trailer, trailer) {
+		t.Fatalf("forwarded %d bytes, length %d, headers %v, transfer encoding %v, trailers %v, error %v", len(got), res.ContentLength, res.Header, res.TransferEncoding, res.Trailer, err)
 	}
 }
 
@@ -105,15 +213,19 @@ func TestResponseBodyLimitPreservesWholeStream(t *testing.T) {
 		{"decoded length", compressed.String(), "gzip", int64(compressed.Len())},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			res := &http.Response{Body: io.NopCloser(strings.NewReader(tc.wire)), ContentLength: tc.length, Header: http.Header{}}
+			source := &countedBody{Reader: strings.NewReader(tc.wire)}
+			res := &http.Response{Body: source, ContentLength: tc.length, Header: http.Header{}}
 			res.Header.Set("Content-Type", "text/plain")
 			res.Header.Set("Content-Encoding", tc.coding)
 			changed, err := rewriteResponseBody(res, rule)
 			if changed || err != nil {
 				t.Fatalf("changed %t, error %v", changed, err)
 			}
-			defer res.Body.Close()
 			data, err := io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			if source.closes != 1 {
+				t.Errorf("source closed %d times", source.closes)
+			}
 			if err != nil || string(data) != tc.wire || res.ContentLength != tc.length || res.Header.Get("Content-Encoding") != tc.coding {
 				t.Fatalf("forwarded %d of %d wire bytes, error %v", len(data), len(tc.wire), err)
 			}

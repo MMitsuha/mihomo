@@ -3,6 +3,7 @@ package rewrite
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"io"
 	"net/textproto"
 	"strconv"
@@ -192,27 +193,55 @@ func rewriteHeader(header http.Header, rule C.Rewrite) bool {
 	return true
 }
 
-// Keep a replayable wire body until the replacement has succeeded. Unknown
-// lengths can cross the buffer limit, in which case the rest stays streaming.
-func bufferRewriteBody(body *io.ReadCloser, length int64) ([]byte, error) {
+// Read one byte past the limit to distinguish an exact fit from an oversized stream.
+func readRewriteBody(r io.Reader) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(r, maxRewriteBodySize+1))
+}
+
+// Keep a replayable wire body until a replacement succeeds. For oversized
+// input the caller owns the original stream and can continue reading it.
+func rewriteBody(body *io.ReadCloser, length int64, encoding string, rule C.Rewrite) (size int64, changed bool, err error) {
 	original := *body
-	data, err := io.ReadAll(io.LimitReader(original, maxRewriteBodySize+1))
-	if err == nil && len(data) > maxRewriteBodySize {
+	if original == nil {
+		return 0, false, io.ErrUnexpectedEOF
+	}
+	wire, err := readRewriteBody(original)
+	if err == nil && len(wire) > maxRewriteBodySize {
 		*body = struct {
 			io.Reader
 			io.Closer
-		}{io.MultiReader(bytes.NewReader(data), original), original}
-		return nil, nil
+		}{io.MultiReader(bytes.NewReader(wire), original), original}
+		return 0, false, nil
 	}
 	_ = original.Close()
+	*body = http.NoBody
 	if err != nil {
-		return nil, err
+		return 0, false, err
 	}
-	if length >= 0 && int64(len(data)) != length {
-		return nil, io.ErrUnexpectedEOF
+	if length >= 0 && int64(len(wire)) != length {
+		return 0, false, io.ErrUnexpectedEOF
 	}
-	*body = io.NopCloser(bytes.NewReader(data))
-	return data, nil
+	*body = io.NopCloser(bytes.NewReader(wire))
+	decoded := wire
+	if encoding == "gzip" {
+		gz, err := gzip.NewReader(bytes.NewReader(wire))
+		if err != nil {
+			return 0, false, nil
+		}
+		decoded, err = readRewriteBody(gz)
+		_ = gz.Close()
+		if err != nil || len(decoded) > maxRewriteBodySize {
+			return 0, false, nil
+		}
+	}
+
+	text := string(decoded)
+	modified := rule.ReplaceSubPayload(text)
+	if modified == text {
+		return 0, false, nil
+	}
+	*body = io.NopCloser(strings.NewReader(modified))
+	return int64(len(modified)), true, nil
 }
 
 func contentEncoding(header http.Header) string {
@@ -227,19 +256,14 @@ func rewriteRequestBody(request *http.Request, rule C.Rewrite) (bool, error) {
 		return false, nil
 	}
 
-	buf, err := bufferRewriteBody(&request.Body, request.ContentLength)
-	if err != nil || buf == nil {
+	size, changed, err := rewriteBody(&request.Body, request.ContentLength, "", rule)
+	if !changed {
 		return false, err
 	}
-	newBody := rule.ReplaceSubPayload(string(buf))
-	if newBody == string(buf) {
-		return false, nil
-	}
-	request.Body = io.NopCloser(strings.NewReader(newBody))
-	if len(newBody) == 0 {
+	if size == 0 {
 		request.Body = http.NoBody
 	}
-	request.ContentLength = int64(len(newBody))
+	request.ContentLength = size
 	request.Header.Set("Content-Length", strconv.FormatInt(request.ContentLength, 10))
 	return true, nil
 }
@@ -257,25 +281,12 @@ func rewriteResponseBody(response *http.Response, rule C.Rewrite) (bool, error) 
 	if encoding != "" && encoding != "identity" && encoding != "gzip" {
 		return false, nil
 	}
-	body, err := bufferRewriteBody(&response.Body, response.ContentLength)
-	if err != nil || body == nil {
+	size, changed, err := rewriteBody(&response.Body, response.ContentLength, encoding, rule)
+	if !changed {
 		return false, err
 	}
-	if encoding == "gzip" {
-		wire := body
-		body, err = mitm.ReadDecompressedBodyLimit(response, maxRewriteBodySize+1)
-		response.Body = io.NopCloser(bytes.NewReader(wire))
-		if err != nil || len(body) > maxRewriteBodySize {
-			return false, nil
-		}
-	}
-	modifiedBody := rule.ReplaceSubPayload(string(body))
-	if modifiedBody == string(body) {
-		return false, nil
-	}
-	response.Body = io.NopCloser(strings.NewReader(modifiedBody))
 	response.Header.Del("Content-Encoding")
-	response.ContentLength = int64(len(modifiedBody))
+	response.ContentLength = size
 	response.Header.Set("Content-Length", strconv.FormatInt(response.ContentLength, 10))
 	if len(response.Trailer) == 0 {
 		response.TransferEncoding = nil

@@ -22,8 +22,20 @@ var (
 )
 
 func NewResponse(code int, body io.Reader, req *http.Request) *http.Response {
-	if body == nil {
-		body = &bytes.Buffer{}
+	var length int64 = -1
+	switch reader := body.(type) {
+	case nil:
+		body = http.NoBody
+		length = 0
+	case *bytes.Buffer:
+		length = int64(reader.Len())
+	case *bytes.Reader:
+		length = int64(reader.Len())
+	case *strings.Reader:
+		length = int64(reader.Len())
+	}
+	if body == http.NoBody {
+		length = 0
 	}
 
 	rc, ok := body.(io.ReadCloser)
@@ -32,14 +44,15 @@ func NewResponse(code int, body io.Reader, req *http.Request) *http.Response {
 	}
 
 	res := &http.Response{
-		StatusCode: code,
-		Status:     fmt.Sprintf("%d %s", code, http.StatusText(code)),
-		Proto:      "HTTP/1.1",
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		Header:     http.Header{},
-		Body:       rc,
-		Request:    req,
+		StatusCode:    code,
+		Status:        fmt.Sprintf("%d %s", code, http.StatusText(code)),
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        http.Header{},
+		Body:          rc,
+		ContentLength: length,
+		Request:       req,
 	}
 
 	if req != nil {

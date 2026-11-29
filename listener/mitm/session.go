@@ -2,17 +2,17 @@ package mitm
 
 import (
 	"io"
-	"net"
+	"sync"
 
 	"github.com/metacubex/http"
 )
 
 type Session struct {
-	conn     net.Conn
 	request  *http.Request
 	response *http.Response
 
-	props map[string]any
+	inboundBody io.Closer
+	props       map[string]any
 }
 
 func (s *Session) Request() *http.Request {
@@ -29,6 +29,9 @@ func (s *Session) GetProperties(key string) (any, bool) {
 }
 
 func (s *Session) SetProperties(key string, val any) {
+	if s.props == nil {
+		s.props = make(map[string]any)
+	}
 	s.props[key] = val
 }
 
@@ -40,19 +43,15 @@ func (s *Session) NewErrorResponse(err error) *http.Response {
 	return NewErrorResponse(s.request, err)
 }
 
-func (s *Session) writeResponse() error {
-	if s.response == nil {
-		return ErrInvalidResponse
-	}
-	defer s.response.Body.Close()
-	return s.response.Write(s.conn)
+// Both the HTTP transport and the downstream session may finish the same
+// request body. Keep the original closer even if a handler replaces req.Body.
+type inboundBody struct {
+	io.ReadCloser
+	once sync.Once
+	err  error
 }
 
-func newSession(conn net.Conn, request *http.Request, response *http.Response) *Session {
-	return &Session{
-		conn:     conn,
-		request:  request,
-		response: response,
-		props:    map[string]any{},
-	}
+func (b *inboundBody) Close() error {
+	b.once.Do(func() { b.err = b.ReadCloser.Close() })
+	return b.err
 }
