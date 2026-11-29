@@ -59,35 +59,46 @@ func (m *succinctDomainMatcher) Count() int {
 	return m.count
 }
 
-func NewSuccinctMatcherGroup(domains []*Domain) (DomainMatcher, error) {
-	var builder trie.DomainSetBuilder
-	m := &succinctDomainMatcher{
-		count: len(domains),
+// SuccinctMatcherBuilder accepts domains as they are decoded. Its zero value
+// is ready to use.
+type SuccinctMatcherBuilder struct {
+	keys  trie.DomainSetBuilder
+	match succinctDomainMatcher
+}
+
+func (b *SuccinctMatcherBuilder) Add(d *Domain) error {
+	b.match.count++
+	switch d.Type {
+	case Domain_Plain, Domain_Regex:
+		matcher, err := matcherTypeMap[d.Type].New(d.Value)
+		if err != nil {
+			return err
+		}
+		b.match.otherMatchers = append(b.match.otherMatchers, matcher)
+	case Domain_Domain:
+		return b.keys.Insert("+." + d.Value)
+	case Domain_Full:
+		return b.keys.Insert(d.Value)
 	}
+	return nil
+}
+
+// Build returns the finished matcher and resets the builder.
+func (b *SuccinctMatcherBuilder) Build() DomainMatcher {
+	m := b.match
+	m.set = b.keys.Build()
+	b.match = succinctDomainMatcher{}
+	return &m
+}
+
+func NewSuccinctMatcherGroup(domains []*Domain) (DomainMatcher, error) {
+	var builder SuccinctMatcherBuilder
 	for _, d := range domains {
-		switch d.Type {
-		case Domain_Plain, Domain_Regex:
-			matcher, err := matcherTypeMap[d.Type].New(d.Value)
-			if err != nil {
-				return nil, err
-			}
-			m.otherMatchers = append(m.otherMatchers, matcher)
-
-		case Domain_Domain:
-			err := builder.Insert("+." + d.Value)
-			if err != nil {
-				return nil, err
-			}
-
-		case Domain_Full:
-			err := builder.Insert(d.Value)
-			if err != nil {
-				return nil, err
-			}
+		if err := builder.Add(d); err != nil {
+			return nil, err
 		}
 	}
-	m.set = builder.Build()
-	return m, nil
+	return builder.Build(), nil
 }
 
 type v2rayDomainMatcher struct {

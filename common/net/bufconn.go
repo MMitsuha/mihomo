@@ -90,6 +90,17 @@ func (c *BufferedConn) ReadCached() *buf.Buffer { // call in sing/common/bufio.C
 	return nil
 }
 
+// TakeForRelay hands the stream and any unread prefix to Relay. After this
+// transfer the caller may still close c, but must read from the returned conn.
+func (c *BufferedConn) TakeForRelay() net.Conn {
+	prefix := c.ReadCached()
+	c.r = nil
+	if prefix == nil {
+		return c.ExtendedConn
+	}
+	return NewCachedConn(c.ExtendedConn, prefix.Bytes())
+}
+
 func (c *BufferedConn) Upstream() any {
 	return c.ExtendedConn
 }

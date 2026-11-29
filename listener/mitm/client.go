@@ -17,7 +17,7 @@ import (
 
 type mitmUserAgentContextKey struct{}
 
-func newServerTransport(source net.Addr, baseMetadata *C.Metadata, tunnel C.Tunnel) (*http.Transport, error) {
+func newServerTransport(source net.Addr, baseMetadata *C.Metadata, tunnel C.Tunnel, allowHTTP2 bool) (*http.Transport, error) {
 	tlsConfig, err := ca.GetTLSConfig(ca.Option{})
 	if err != nil {
 		return nil, err
@@ -28,20 +28,15 @@ func newServerTransport(source net.Addr, baseMetadata *C.Metadata, tunnel C.Tunn
 			return newTunnelConn(ctx, address, source, baseMetadata, tunnel, userAgent)
 		},
 		TLSClientConfig:     tlsConfig,
-		ForceAttemptHTTP2:   true,
+		ForceAttemptHTTP2:   allowHTTP2,
 		DisableCompression:  true,
 		Proxy:               nil,
 		TLSHandshakeTimeout: C.DefaultTLSTimeout,
 	}, nil
 }
 
-func getServerConn(serverConn *N.BufferedConn, request *http.Request, source net.Addr, baseMetadata *C.Metadata, tunnel C.Tunnel) (*N.BufferedConn, error) {
-	if serverConn != nil {
-		return serverConn, nil
-	}
-
-	address := serverAddress(request, baseMetadata)
-	left, err := newTunnelConn(context.Background(), address, source, baseMetadata, tunnel, request.Header.Get("User-Agent"))
+func dialRelayConn(request *http.Request, source net.Addr, baseMetadata *C.Metadata, tunnel C.Tunnel) (*N.BufferedConn, error) {
+	left, err := newTunnelConn(request.Context(), baseMetadata.RemoteAddress(), source, baseMetadata, tunnel, "")
 	if err != nil {
 		return nil, err
 	}
@@ -69,25 +64,6 @@ func getServerConn(serverConn *N.BufferedConn, request *http.Request, source net
 	}
 
 	return N.NewBufferedConn(tlsConn), nil
-}
-
-func serverAddress(request *http.Request, baseMetadata *C.Metadata) string {
-	address := request.URL.Host
-	if address == "" {
-		address = request.Host
-	}
-	if address == "" {
-		address = baseMetadata.RemoteAddress()
-	}
-
-	if _, _, err := net.SplitHostPort(address); err != nil {
-		port := "80"
-		if (request.URL != nil && request.URL.Scheme == "https") || request.TLS != nil {
-			port = "443"
-		}
-		address = net.JoinHostPort(address, port)
-	}
-	return address
 }
 
 func newTunnelConn(ctx context.Context, address string, source net.Addr, baseMetadata *C.Metadata, tunnel C.Tunnel, userAgent string) (net.Conn, error) {

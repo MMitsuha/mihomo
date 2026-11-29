@@ -2,7 +2,9 @@ package tunnel
 
 import (
 	"context"
+	"io"
 	"net"
+	"strings"
 	"testing"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -10,6 +12,71 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/tls"
 )
+
+func TestMitmPrefilterReadsFragmentedHost(t *testing.T) {
+	defer restoreMitmConfigForTest(setMitmConfigForTest(&C.MitmConfig{
+		Enable: true, Ports: []uint16{80}, DomainMatchers: testMitmDomainMatchers(t, "example.com"),
+	}))(t)
+	for _, tc := range []struct {
+		host, fallback string
+		want           mitmDecision
+	}{
+		{"example.com", "other.test", mitmDecisionHandle},
+		{"other.test", "example.com", mitmDecisionSkip},
+	} {
+		client, server := net.Pipe()
+		prefix := "GET / HTTP/1.1\r\nX-Note: " + strings.Repeat("a", 4200) + "\r\n"
+		suffix := "Host: " + tc.host + "\r\n\r\n"
+		go func() {
+			defer client.Close()
+			io.WriteString(client, prefix)
+			io.WriteString(client, suffix)
+		}()
+		conn := N.NewBufferedConn(server)
+		metadata := &C.Metadata{NetWork: C.TCP, Type: C.HTTP, DstPort: 80, Host: tc.fallback}
+		_, got := getMitmConfig(conn, metadata)
+		data, err := io.ReadAll(conn)
+		conn.Close()
+		if got != tc.want || err != nil || string(data) != prefix+suffix {
+			t.Fatalf("Host %s: decision %d (want %d), preserved %d bytes, error %v", tc.host, got, tc.want, len(data), err)
+		}
+	}
+}
+
+type fragmentedClientConn struct{ net.Conn }
+
+func (c fragmentedClientConn) Write(b []byte) (int, error) {
+	written := 0
+	for len(b) > 0 {
+		n := 16
+		if n > len(b) {
+			n = len(b)
+		}
+		n, err := c.Conn.Write(b[:n])
+		written += n
+		if err != nil {
+			return written, err
+		}
+		b = b[n:]
+	}
+	return written, nil
+}
+
+func TestMitmPrefilterReadsFragmentedClientHello(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go func() {
+		tlsConn := tls.Client(fragmentedClientConn{client}, &tls.Config{ServerName: "example.com"})
+		_ = tlsConn.Handshake()
+	}()
+	conn := N.NewBufferedConn(server)
+	got := sniffMitmPrefilterHost(conn)
+	prefix, err := conn.Peek(3)
+	if got.host != "example.com" || err != nil || prefix[0] != 0x16 {
+		t.Fatalf("host %q, buffered TLS prefix %x, error %v", got.host, prefix, err)
+	}
+}
 
 func TestGetMitmConfigMatchesHTTPHostDomainFilter(t *testing.T) {
 	defer restoreMitmConfigForTest(setMitmConfigForTest(&C.MitmConfig{

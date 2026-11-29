@@ -7,6 +7,7 @@ import (
 
 	"github.com/metacubex/mihomo/component/geodata/router"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	"github.com/metacubex/mihomo/log"
 	"google.golang.org/protobuf/proto"
 )
@@ -53,6 +54,16 @@ func (g GeoIPCache) Unmarshal(filename, code string) (*router.GeoIP, error) {
 
 	case errFailedToReadBytes, errFailedToReadExpectedLenBytes,
 		errInvalidGeodataFile, errInvalidGeodataVarintLength:
+		if features.WithLowMemory {
+			var entry router.GeoIP
+			if err := visitGeoList(filename, code, func(data []byte) error {
+				return proto.Unmarshal(data, &entry)
+			}); err != nil {
+				return nil, err
+			}
+			g.Set(idx, &entry)
+			return &entry, nil
+		}
 		log.Warnln("failed to decode geoip file: %s%s", filename, ", fallback to the original ReadFile method")
 		geoipBytes, err = os.ReadFile(asset)
 		if err != nil {
@@ -118,6 +129,16 @@ func (g GeoSiteCache) Unmarshal(filename, code string) (*router.GeoSite, error) 
 
 	case errFailedToReadBytes, errFailedToReadExpectedLenBytes,
 		errInvalidGeodataFile, errInvalidGeodataVarintLength:
+		if features.WithLowMemory {
+			var entry router.GeoSite
+			if err := visitGeoList(filename, code, func(data []byte) error {
+				return proto.Unmarshal(data, &entry)
+			}); err != nil {
+				return nil, err
+			}
+			g.Set(idx, &entry)
+			return &entry, nil
+		}
 		log.Warnln("failed to decode geosite file: %s%s", filename, ", fallback to the original ReadFile method")
 		geositeBytes, err = os.ReadFile(asset)
 		if err != nil {

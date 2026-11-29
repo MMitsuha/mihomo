@@ -20,6 +20,14 @@ var (
 )
 
 func emitBytes(f io.ReadSeeker, code string) ([]byte, error) {
+	end, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	remaining := uint64(end)
 	reader := bufio.NewReaderSize(f, 16*1024)
 	readError := func(err error) error {
 		switch err {
@@ -38,6 +46,9 @@ func emitBytes(f io.ReadSeeker, code string) ([]byte, error) {
 			b, err := reader.ReadByte()
 			if err != nil {
 				return 0, readError(err)
+			}
+			if len(lengthBytes) == 10 {
+				return 0, errInvalidGeodataVarintLength
 			}
 			lengthBytes = append(lengthBytes, b)
 			if b < 128 {
@@ -61,6 +72,11 @@ func emitBytes(f io.ReadSeeker, code string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		entryHeader := uint64(1 + len(lengthBytes))
+		if remaining < entryHeader || length > remaining-entryHeader || length < 2 {
+			return nil, errInvalidGeodataFile
+		}
+		remaining -= entryHeader + length
 		b, err = reader.ReadByte()
 		if err != nil {
 			return nil, readError(err)
@@ -71,6 +87,10 @@ func emitBytes(f io.ReadSeeker, code string) ([]byte, error) {
 		codeLength, err := readLength()
 		if err != nil {
 			return nil, err
+		}
+		codeHeader := uint64(1 + len(lengthBytes))
+		if length < codeHeader || codeLength > length-codeHeader {
+			return nil, errInvalidGeodataFile
 		}
 		name := make([]byte, codeLength)
 		if _, err := io.ReadFull(reader, name); err != nil {

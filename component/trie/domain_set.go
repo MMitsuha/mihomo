@@ -36,25 +36,23 @@ type DomainSetBuilder struct {
 // Insert validates and adds a domain pattern to the builder. It accepts the
 // same domain syntax as [DomainTrie.Insert].
 func (b *DomainSetBuilder) Insert(domain string) error {
-	parts, err := ValidAndSplitDomain(domain)
+	domain, err := normalizeDomain(domain)
 	if err != nil {
 		return err
 	}
 
-	if parts[0] == complexWildcard {
-		b.insert(parts[1:])
-		b.insert(parts)
+	exactAndSuffix := strings.HasPrefix(domain, "+.")
+	if domain[0] == domainStepByte {
+		domain = complexWildcard + domain
+	}
+	key := utils.Reverse(domain)
+	if exactAndSuffix {
+		// The exact key is the wildcard key without its reversed ".+" marker.
+		b.keys = append(b.keys, key[:len(key)-2], key)
 	} else {
-		b.insert(parts)
+		b.keys = append(b.keys, key)
 	}
 	return nil
-}
-
-func (b *DomainSetBuilder) insert(parts []string) {
-	if parts[0] == dotWildcard {
-		parts[0] = complexWildcard
-	}
-	b.keys = append(b.keys, utils.Reverse(joinDomain(parts)))
 }
 
 // IsEmpty reports whether the builder contains any domain paths.

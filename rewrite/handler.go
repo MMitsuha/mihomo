@@ -3,7 +3,6 @@ package rewrite
 import (
 	"bufio"
 	"bytes"
-	"errors"
 	"io"
 	"net/textproto"
 	"strconv"
@@ -70,7 +69,12 @@ func (h *Handler) HandleRequest(session *mitm.Session) (*http.Request, *http.Res
 		}
 		return nil, nil
 	case C.MitmRequestBody:
-		if rewriteRequestBody(request, rule) {
+		changed, err := rewriteRequestBody(request, rule)
+		if err != nil {
+			response = session.NewResponse(http.StatusBadRequest, nil)
+			break
+		}
+		if changed {
 			return request, nil
 		}
 		return nil, nil
@@ -105,7 +109,11 @@ func (h *Handler) HandleResponse(session *mitm.Session) *http.Response {
 			return response
 		}
 	case C.MitmResponseBody:
-		if rewriteResponseBody(response, rule) {
+		changed, err := rewriteResponseBody(response, rule)
+		if err != nil {
+			return session.NewErrorResponse(err)
+		}
+		if changed {
 			return response
 		}
 	}
@@ -128,9 +136,7 @@ func (h *Handler) matchRewriteRule(url string, isRequest bool) (rr C.Rewrite, su
 			}
 
 			rr = r
-			for _, fg := range match.Groups() {
-				sub = append(sub, fg.String())
-			}
+			sub = matchGroups(match)
 			return true
 		})
 		return
@@ -152,15 +158,29 @@ func rewriteHeader(header http.Header, rule C.Rewrite) bool {
 		return false
 	}
 
-	rawHeader := &bytes.Buffer{}
-	if err := header.Write(rawHeader); err != nil {
+	var rawHeader strings.Builder
+	if err := header.Write(&rawHeader); err != nil {
 		return false
 	}
 
 	newRawHeader := rule.ReplaceSubPayload(rawHeader.String())
-	tb := textproto.NewReader(bufio.NewReader(strings.NewReader(newRawHeader)))
-	newHeader, err := tb.ReadMIMEHeader()
-	if err != nil && !errors.Is(err, io.EOF) {
+	if newRawHeader == rawHeader.String() {
+		return false
+	}
+	// Removing a field may leave a blank line. A MIME reader would treat it
+	// as the end of the header and discard every field after it.
+	var block strings.Builder
+	for _, line := range strings.Split(newRawHeader, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line != "" {
+			block.WriteString(line)
+			block.WriteString("\r\n")
+		}
+	}
+	block.WriteString("\r\n")
+	reader := textproto.NewReader(bufio.NewReader(strings.NewReader(block.String())))
+	newHeader, err := reader.ReadMIMEHeader()
+	if err != nil {
 		return false
 	}
 	for key := range header {
@@ -172,39 +192,93 @@ func rewriteHeader(header http.Header, rule C.Rewrite) bool {
 	return true
 }
 
-func rewriteRequestBody(request *http.Request, rule C.Rewrite) bool {
-	if !CanRewriteBody(request.ContentLength, request.Header.Get("Content-Type")) {
-		return false
+// Keep a replayable wire body until the replacement has succeeded. Unknown
+// lengths can cross the buffer limit, in which case the rest stays streaming.
+func bufferRewriteBody(body *io.ReadCloser, length int64) ([]byte, error) {
+	original := *body
+	data, err := io.ReadAll(io.LimitReader(original, maxRewriteBodySize+1))
+	if err == nil && len(data) > maxRewriteBodySize {
+		*body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(data), original), original}
+		return nil, nil
 	}
-
-	buf := make([]byte, request.ContentLength)
-	if _, err := io.ReadFull(request.Body, buf); err != nil {
-		return false
+	_ = original.Close()
+	if err != nil {
+		return nil, err
 	}
-	_ = request.Body.Close()
-
-	newBody := rule.ReplaceSubPayload(string(buf))
-	request.Body = io.NopCloser(strings.NewReader(newBody))
-	request.ContentLength = int64(len(newBody))
-	request.Header.Set("Content-Length", strconv.FormatInt(request.ContentLength, 10))
-	return true
+	if length >= 0 && int64(len(data)) != length {
+		return nil, io.ErrUnexpectedEOF
+	}
+	*body = io.NopCloser(bytes.NewReader(data))
+	return data, nil
 }
 
-func rewriteResponseBody(response *http.Response, rule C.Rewrite) bool {
-	if !CanRewriteResponseBody(response.ContentLength, response.Header.Get("Content-Type")) {
-		return false
+func contentEncoding(header http.Header) string {
+	return strings.ToLower(strings.TrimSpace(strings.Join(header.Values("Content-Encoding"), ",")))
+}
+
+func rewriteRequestBody(request *http.Request, rule C.Rewrite) (bool, error) {
+	if !CanRewriteBody(request.ContentLength, request.Header.Get("Content-Type")) {
+		return false, nil
+	}
+	if encoding := contentEncoding(request.Header); encoding != "" && encoding != "identity" {
+		return false, nil
 	}
 
-	body, err := mitm.ReadDecompressedBody(response)
-	_ = response.Body.Close()
-	if err != nil {
-		return false
+	buf, err := bufferRewriteBody(&request.Body, request.ContentLength)
+	if err != nil || buf == nil {
+		return false, err
+	}
+	newBody := rule.ReplaceSubPayload(string(buf))
+	if newBody == string(buf) {
+		return false, nil
+	}
+	request.Body = io.NopCloser(strings.NewReader(newBody))
+	if len(newBody) == 0 {
+		request.Body = http.NoBody
+	}
+	request.ContentLength = int64(len(newBody))
+	request.Header.Set("Content-Length", strconv.FormatInt(request.ContentLength, 10))
+	return true, nil
+}
+
+func rewriteResponseBody(response *http.Response, rule C.Rewrite) (bool, error) {
+	if !CanRewriteResponseBody(response.ContentLength, response.Header.Get("Content-Type")) || response.Body == nil || response.Body == http.NoBody {
+		return false, nil
+	}
+	if response.StatusCode == http.StatusPartialContent || (response.StatusCode >= 100 && response.StatusCode < 200) ||
+		(response.Request != nil && response.Request.Method == http.MethodHead) {
+		return false, nil
 	}
 
-	modifiedBody := []byte(rule.ReplaceSubPayload(string(body)))
-	response.Body = io.NopCloser(bytes.NewReader(modifiedBody))
+	encoding := contentEncoding(response.Header)
+	if encoding != "" && encoding != "identity" && encoding != "gzip" {
+		return false, nil
+	}
+	body, err := bufferRewriteBody(&response.Body, response.ContentLength)
+	if err != nil || body == nil {
+		return false, err
+	}
+	if encoding == "gzip" {
+		wire := body
+		body, err = mitm.ReadDecompressedBodyLimit(response, maxRewriteBodySize+1)
+		response.Body = io.NopCloser(bytes.NewReader(wire))
+		if err != nil || len(body) > maxRewriteBodySize {
+			return false, nil
+		}
+	}
+	modifiedBody := rule.ReplaceSubPayload(string(body))
+	if modifiedBody == string(body) {
+		return false, nil
+	}
+	response.Body = io.NopCloser(strings.NewReader(modifiedBody))
 	response.Header.Del("Content-Encoding")
 	response.ContentLength = int64(len(modifiedBody))
 	response.Header.Set("Content-Length", strconv.FormatInt(response.ContentLength, 10))
-	return true
+	if len(response.Trailer) == 0 {
+		response.TransferEncoding = nil
+	}
+	return true, nil
 }

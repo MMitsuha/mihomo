@@ -18,6 +18,7 @@ import (
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/tls"
+	"golang.org/x/net/http/httpguts"
 )
 
 func HandleConn(c net.Conn, metadata *C.Metadata, tunnel C.Tunnel, opt *Option) {
@@ -26,24 +27,11 @@ func HandleConn(c net.Conn, metadata *C.Metadata, tunnel C.Tunnel, opt *Option) 
 		return
 	}
 
-	var (
-		sourceAddr = sourceAddrFromMetadata(metadata, c.RemoteAddr())
-		serverConn *N.BufferedConn
-		connState  *tls.ConnectionState
-	)
-
-	defer func() {
-		if serverConn != nil {
-			_ = serverConn.Close()
-		}
-	}()
-
-	conn := N.NewBufferedConn(c)
-	var err error
-	conn, connState, err = prepareClientConn(conn, metadata, opt)
+	sourceAddr := sourceAddrFromMetadata(metadata, c.RemoteAddr())
+	conn, connState, err := prepareClientConn(N.NewBufferedConn(c), metadata, opt)
+	defer conn.Close()
 	if err != nil {
 		handleError(opt, nil, err)
-		_ = conn.Close()
 		return
 	}
 	if connState != nil && connState.NegotiatedProtocol == http.Http2NextProtoTLS {
@@ -57,7 +45,7 @@ func HandleConn(c net.Conn, metadata *C.Metadata, tunnel C.Tunnel, opt *Option) 
 
 	if !isBufferedHTTP(conn) {
 		request := rawRelayRequest(metadata, connState)
-		serverConn, err = getServerConn(serverConn, request, sourceAddr, metadata, tunnel)
+		serverConn, err := dialRelayConn(request, sourceAddr, metadata, tunnel)
 		if err == nil {
 			N.Relay(serverConn, conn)
 		} else {
@@ -65,6 +53,13 @@ func HandleConn(c net.Conn, metadata *C.Metadata, tunnel C.Tunnel, opt *Option) 
 		}
 		return
 	}
+
+	transport, err := newServerTransport(sourceAddr, metadata, tunnel, false)
+	if err != nil {
+		handleError(opt, nil, err)
+		return
+	}
+	defer transport.CloseIdleConnections()
 
 	for {
 		if err = conn.SetReadDeadline(time.Now().Add(65 * time.Second)); err != nil {
@@ -88,70 +83,41 @@ func HandleConn(c net.Conn, metadata *C.Metadata, tunnel C.Tunnel, opt *Option) 
 			continue
 		}
 
-		if isCertificateRequest(request) {
-			if err = prepareCertificateResponse(session); err != nil {
+		if request.ProtoAtLeast(1, 1) && request.Body != http.NoBody && strings.EqualFold(request.Header.Get("Expect"), "100-continue") {
+			if _, err := io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
 				handleError(opt, session, err)
-				continue
+				return
 			}
-			if err = session.writeResponse(); err != nil {
-				handleError(opt, session, err)
-			}
-			continue
+			request.Header.Del("Expect")
 		}
 
-		removeHopByHopHeaders(request.Header)
-		removeExtraHTTPHostPort(request)
-
-		newReq, newRes := opt.Handler.HandleRequest(session)
-		if newReq != nil {
-			session.request = newReq
-			request = newReq
-		}
-		if newRes != nil {
-			session.response = newRes
-			if err = writeResponse(session, false); err != nil {
-				handleError(opt, session, err)
-				break
-			}
-			continue
-		}
-
-		request.RequestURI = ""
-		if request.URL.Host == "" {
-			session.response = session.NewErrorResponse(ErrInvalidURL)
-		} else {
-			serverConn, err = getServerConn(serverConn, request, sourceAddr, metadata, tunnel)
-			if err != nil {
-				session.response = session.NewErrorResponse(err)
-			} else if err = request.Write(serverConn); err != nil {
-				session.response = session.NewErrorResponse(err)
-			} else {
-				session.response, err = http.ReadResponse(serverConn.Reader(), request)
-				if err != nil {
-					session.response = session.NewErrorResponse(err)
+		processRequest(session, opt, transport)
+		if session.response.StatusCode == http.StatusSwitchingProtocols {
+			if upstream, ok := session.response.Body.(io.ReadWriteCloser); ok && isWebsocketUpgrade(session.request.Header) && isWebsocketUpgrade(session.response.Header) {
+				if err := relayWebsocket(conn, session.response, upstream); err != nil {
+					opt.Handler.HandleError(session, err)
 				}
+				return
 			}
+			session.response.Body.Close()
+			session.response = session.NewErrorResponse(ErrInvalidResponse)
 		}
 
-		if err = writeResponseWithHandler(session, opt, !session.response.Close); err != nil {
+		session.response.Close = session.response.Close || request.Close
+		if err = writeResponse(session); err != nil {
 			handleError(opt, session, err)
 			break
 		}
-
-		if isWebsocketRequest(request) && session.response.StatusCode == http.StatusSwitchingProtocols {
-			N.Relay(serverConn, conn)
-			return
+		if session.response.Close || request.Body.Close() != nil {
+			break
 		}
 	}
-
-	_ = conn.Close()
 }
 
 func handleHTTP2Conn(conn *N.BufferedConn, connState *tls.ConnectionState, sourceAddr net.Addr, metadata *C.Metadata, tunnel C.Tunnel, opt *Option) {
-	transport, err := newServerTransport(sourceAddr, metadata, tunnel)
+	transport, err := newServerTransport(sourceAddr, metadata, tunnel, true)
 	if err != nil {
 		handleError(opt, nil, err)
-		_ = conn.Close()
 		return
 	}
 	defer transport.CloseIdleConnections()
@@ -175,23 +141,28 @@ func handleHTTP2Request(w http.ResponseWriter, request *http.Request, connState 
 	if request.Method == http.MethodConnect {
 		session.response = session.NewResponse(http.StatusMethodNotAllowed, nil)
 		session.response.Close = true
-		if err := writeHTTPResponse(w, session); err != nil {
-			handleError(opt, session, err)
-		}
-		return
+	} else {
+		processRequest(session, opt, transport)
 	}
+	if err := writeHTTPResponse(w, session); err != nil {
+		handleError(opt, session, err)
+	}
+}
 
+func processRequest(session *Session, opt *Option, transport *http.Transport) {
+	request := session.request
 	if isCertificateRequest(request) {
 		if err := prepareCertificateResponse(session); err != nil {
 			session.response = session.NewErrorResponse(err)
 		}
-		if err := writeHTTPResponse(w, session); err != nil {
-			handleError(opt, session, err)
-		}
 		return
 	}
 
+	upgrade := request.ProtoMajor == 1 && isWebsocketUpgrade(request.Header)
 	removeHopByHopHeaders(request.Header)
+	if upgrade {
+		setWebsocketUpgrade(request.Header)
+	}
 	removeExtraHTTPHostPort(request)
 
 	newReq, newRes := opt.Handler.HandleRequest(session)
@@ -201,9 +172,6 @@ func handleHTTP2Request(w http.ResponseWriter, request *http.Request, connState 
 	}
 	if newRes != nil {
 		session.response = newRes
-		if err := writeHTTPResponse(w, session); err != nil {
-			handleError(opt, session, err)
-		}
 		return
 	}
 
@@ -224,9 +192,6 @@ func handleHTTP2Request(w http.ResponseWriter, request *http.Request, connState 
 
 	if res := opt.Handler.HandleResponse(session); res != nil {
 		session.response = res
-	}
-	if err := writeHTTPResponse(w, session); err != nil {
-		handleError(opt, session, err)
 	}
 }
 
@@ -308,7 +273,7 @@ func prepareRequest(connState *tls.ConnectionState, request *http.Request, metad
 		request.URL.Scheme = "https"
 	}
 
-	if request.Header.Get("Accept-Encoding") != "" {
+	if httpguts.HeaderValuesContainsToken(request.Header.Values("Accept-Encoding"), "gzip") {
 		request.Header.Set("Accept-Encoding", "gzip")
 	}
 }
@@ -344,25 +309,45 @@ func prepareCertificateResponse(session *Session) error {
 	return nil
 }
 
-func writeResponseWithHandler(session *Session, opt *Option, keepAlive bool) error {
-	if res := opt.Handler.HandleResponse(session); res != nil {
-		session.response = res
-	}
-	return writeResponse(session, keepAlive)
-}
-
-func writeResponse(session *Session, keepAlive bool) error {
+func writeResponse(session *Session) error {
 	if session.response == nil {
 		return ErrInvalidResponse
 	}
 
 	removeHopByHopHeaders(session.response.Header)
-	if keepAlive && !session.response.Close {
+	if !session.response.Close {
 		session.response.Header.Set("Connection", "keep-alive")
 		session.response.Header.Set("Keep-Alive", "timeout=60")
 	}
 
 	return session.writeResponse()
+}
+
+func relayWebsocket(client *N.BufferedConn, response *http.Response, upstream io.ReadWriteCloser) error {
+	defer upstream.Close()
+	// Transport's 101 body owns the upgraded connection, including any
+	// frames it buffered along with the handshake headers.
+	response.Body = nil
+	removeHopByHopHeaders(response.Header)
+	setWebsocketUpgrade(response.Header)
+	if err := response.Write(client); err != nil {
+		return err
+	}
+	_ = client.SetReadDeadline(time.Time{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, err := io.Copy(upstream, client)
+		if cw, ok := upstream.(interface{ CloseWrite() error }); err == nil && ok && cw.CloseWrite() == nil {
+			return
+		}
+		_ = upstream.Close()
+	}()
+	_, err := io.Copy(client, upstream)
+	_ = client.Close()
+	_ = upstream.Close()
+	<-done
+	return err
 }
 
 func writeHTTPResponse(w http.ResponseWriter, session *Session) error {

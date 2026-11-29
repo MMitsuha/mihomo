@@ -229,11 +229,6 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 	}
 	defer httpResp.Body.Close()
 
-	body, err := io.ReadAll(httpResp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", doh.url, err)
-	}
-
 	if httpResp.StatusCode != http.StatusOK {
 		return nil,
 			fmt.Errorf(
@@ -244,15 +239,18 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 			)
 	}
 
+	body, err := io.ReadAll(io.LimitReader(httpResp.Body, MaxMsgSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", doh.url, err)
+	}
+	if len(body) > MaxMsgSize {
+		return nil, fmt.Errorf("response from %s exceeds %d bytes", doh.url, MaxMsgSize)
+	}
+
 	resp = &D.Msg{}
 	err = resp.Unpack(body)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"unpacking response from %s: body is %s: %w",
-			doh.url,
-			body,
-			err,
-		)
+		return nil, fmt.Errorf("unpacking response from %s: %w", doh.url, err)
 	}
 
 	if resp.Id != req.Id {

@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/component/mmdb"
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/oschwald/maxminddb-golang"
@@ -107,8 +108,6 @@ func UpdateASN() (err error) {
 }
 
 func UpdateGeoIp() (err error) {
-	geoLoader, err := geodata.GetGeoDataLoader("standard")
-
 	vehicle := resource.NewHTTPVehicle(geodata.GeoIpUrl(), C.Path.GeoIP(), "", nil, defaultHttpTimeout, 0)
 	var oldHash utils.HashType
 	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
@@ -125,7 +124,7 @@ func UpdateGeoIp() (err error) {
 		return fmt.Errorf("can't download GeoIP database file: no data")
 	}
 
-	if _, err = geoLoader.LoadIPByBytes(data, "cn"); err != nil {
+	if err = verifyUpdatedDatabase(C.GeoipName, data); err != nil {
 		return fmt.Errorf("invalid GeoIP database file: %s", err)
 	}
 
@@ -137,8 +136,6 @@ func UpdateGeoIp() (err error) {
 }
 
 func UpdateGeoSite() (err error) {
-	geoLoader, err := geodata.GetGeoDataLoader("standard")
-
 	vehicle := resource.NewHTTPVehicle(geodata.GeoSiteUrl(), C.Path.GeoSite(), "", nil, defaultHttpTimeout, 0)
 	var oldHash utils.HashType
 	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
@@ -155,7 +152,7 @@ func UpdateGeoSite() (err error) {
 		return fmt.Errorf("can't download GeoSite database file: no data")
 	}
 
-	if _, err = geoLoader.LoadSiteByBytes(data, "cn"); err != nil {
+	if err = verifyUpdatedDatabase(C.GeositeName, data); err != nil {
 		return fmt.Errorf("invalid GeoSite database file: %s", err)
 	}
 
@@ -166,10 +163,29 @@ func UpdateGeoSite() (err error) {
 	return nil
 }
 
+func verifyUpdatedDatabase(name string, data []byte) error {
+	if features.WithLowMemory {
+		return geodata.VerifyDatabase(name, data)
+	}
+	loader, err := geodata.GetGeoDataLoader("standard")
+	if err != nil {
+		return err
+	}
+	if name == C.GeoipName {
+		_, err = loader.LoadIPByBytes(data, "cn")
+	} else {
+		_, err = loader.LoadSiteByBytes(data, "cn")
+	}
+	return err
+}
+
 func updateGeoDatabases() error {
 	defer runtime.GC()
 
 	b := errgroup.Group{}
+	if features.WithLowMemory {
+		b.SetLimit(1)
+	}
 
 	if geodata.GeoIpEnable() {
 		if geodata.GeodataMode() {
@@ -195,11 +211,10 @@ var ErrGetDatabaseUpdateSkip = errors.New("GEO database is updating, skip")
 func UpdateGeoDatabases() error {
 	log.Infoln("[GEO] Start updating GEO database")
 
-	if updatingGeo.Load() {
+	if !updatingGeo.CompareAndSwap(false, true) {
 		return ErrGetDatabaseUpdateSkip
 	}
 
-	updatingGeo.Store(true)
 	defer updatingGeo.Store(false)
 
 	log.Infoln("[GEO] Updating GEO database")

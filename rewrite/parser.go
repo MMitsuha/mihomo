@@ -23,7 +23,7 @@ func ParseRewrite(line RawMitmRule) (C.Rewrite, error) {
 	case C.Mitm302, C.Mitm307:
 		rulePayload = line.New
 	case C.MitmRequestHeader, C.MitmResponseHeader:
-		old := ".*"
+		old := `[^\r\n]+`
 		if line.Old != nil {
 			old = *line.Old
 		}
@@ -34,7 +34,7 @@ func ParseRewrite(line RawMitmRule) (C.Rewrite, error) {
 		}
 		rulePayload = line.New
 	case C.MitmRequestBody, C.MitmResponseBody:
-		old := ".*"
+		old := `\A.*\z`
 		options := regexp.RegexOptions(regexp.Singleline)
 		if line.Old != nil {
 			old = *line.Old

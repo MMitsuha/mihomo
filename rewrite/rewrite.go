@@ -1,6 +1,7 @@
 package rewrite
 
 import (
+	stdregexp "regexp"
 	"strconv"
 	"strings"
 
@@ -9,6 +10,8 @@ import (
 
 	C "github.com/metacubex/mihomo/constant"
 )
+
+var groupReference = stdregexp.MustCompile(`\$[1-9][0-9]*`)
 
 type RawMitmRule struct {
 	Url    string        `yaml:"url" json:"url"`
@@ -46,11 +49,13 @@ func (r *RewriteRule) RulePayload() string {
 }
 
 func (r *RewriteRule) ReplaceURLPayload(matchSub []string) string {
-	url := r.rulePayload
-	for i := 1; i < len(matchSub); i++ {
-		url = strings.ReplaceAll(url, "$"+strconv.Itoa(i), matchSub[i])
-	}
-	return url
+	return groupReference.ReplaceAllStringFunc(r.rulePayload, func(ref string) string {
+		i, err := strconv.Atoi(ref[1:])
+		if err != nil || i >= len(matchSub) {
+			return ref
+		}
+		return matchSub[i]
+	})
 }
 
 func (r *RewriteRule) ReplaceSubPayload(oldData string) string {
@@ -58,23 +63,25 @@ func (r *RewriteRule) ReplaceSubPayload(oldData string) string {
 		return oldData
 	}
 
-	payload := r.rulePayload
-	sub, err := r.ruleRegx.FindStringMatch(oldData)
-	for err == nil && sub != nil {
-		groups := make([]string, 0, len(sub.Groups()))
-		for _, fg := range sub.Groups() {
-			groups = append(groups, fg.String())
+	result, err := r.ruleRegx.ReplaceFunc(oldData, func(match regexp.Match) string {
+		if !strings.Contains(r.rulePayload, "$") {
+			return r.rulePayload
 		}
-
-		replacement := payload
-		for i := 1; i < len(groups); i++ {
-			replacement = strings.ReplaceAll(replacement, "$"+strconv.Itoa(i), groups[i])
-		}
-
-		oldData = strings.Replace(oldData, groups[0], replacement, 1)
-		sub, err = r.ruleRegx.FindNextMatch(sub)
+		return r.ReplaceURLPayload(matchGroups(&match))
+	}, -1, -1)
+	if err != nil {
+		return oldData
 	}
-	return oldData
+	return result
+}
+
+func matchGroups(match *regexp.Match) []string {
+	groups := match.Groups()
+	values := make([]string, len(groups))
+	for i := range groups {
+		values[i] = groups[i].String()
+	}
+	return values
 }
 
 func NewRewriteRule(urlRegx *regexp.Regexp, ruleType C.RewriteType, ruleRegx *regexp.Regexp, rulePayload string) *RewriteRule {

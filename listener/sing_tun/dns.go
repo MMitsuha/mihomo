@@ -9,6 +9,7 @@ import (
 
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	"github.com/metacubex/mihomo/listener/sing"
 	"github.com/metacubex/mihomo/log"
 
@@ -44,7 +45,7 @@ func (h *ListenerHandler) NewPacket(ctx context.Context, key netip.AddrPort, buf
 			RearHeadroom:  network.CalculateRearHeadroom(writer),
 			MTU:           resolver.SafeDnsPacketSize,
 		}
-		go relayDnsPacket(ctx, buffer, rwOptions, metadata.Destination, nil, &writer)
+		startDNSRelay(ctx, buffer, rwOptions, metadata.Destination, nil, &writer)
 		return
 	}
 	h.ListenerHandler.NewPacket(ctx, key, buffer, metadata, init)
@@ -96,14 +97,33 @@ func (h *ListenerHandler) NewPacketConnection(ctx context.Context, conn network.
 				}
 				return err
 			}
-			go relayDnsPacket(ctx, readBuff, rwOptions, dest, &mutex, &writer)
+			startDNSRelay(ctx, readBuff, rwOptions, dest, &mutex, &writer)
 		}
 		return nil
 	}
 	return h.ListenerHandler.NewPacketConnection(ctx, conn, metadata)
 }
 
+// Bound all TUN UDP DNS relays together on memory-constrained platforms.
+// A stalled upstream must not stall the packet reader or queue another query.
+var dnsRelaySlots = make(chan struct{}, 64)
+
+func startDNSRelay(ctx context.Context, packet *buf.Buffer, options network.ReadWaitOptions, dest M.Socksaddr, mutex *sync.Mutex, writer *network.PacketWriter) {
+	if features.WithLowMemory {
+		select {
+		case dnsRelaySlots <- struct{}{}:
+		default:
+			packet.Release()
+			return
+		}
+	}
+	go relayDnsPacket(ctx, packet, options, dest, mutex, writer)
+}
+
 func relayDnsPacket(ctx context.Context, readBuff *buf.Buffer, rwOptions network.ReadWaitOptions, dest M.Socksaddr, mutex *sync.Mutex, writer *network.PacketWriter) {
+	if features.WithLowMemory {
+		defer func() { <-dnsRelaySlots }()
+	}
 	ctx, cancel := context.WithTimeout(ctx, resolver.DefaultDnsRelayTimeout)
 	defer cancel()
 	inData := readBuff.Bytes()

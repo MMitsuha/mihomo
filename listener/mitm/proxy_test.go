@@ -2,6 +2,7 @@ package mitm_test
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -20,6 +21,161 @@ import (
 	"github.com/metacubex/http"
 	"github.com/metacubex/tls"
 )
+
+type tunnelFunc func(net.Conn, *C.Metadata)
+
+func (f tunnelFunc) HandleTCPConn(conn net.Conn, metadata *C.Metadata) { f(conn, metadata) }
+func (tunnelFunc) HandleUDPPacket(C.UDPPacket, *C.Metadata)            {}
+func (tunnelFunc) NatTable() C.NatTable                                { return nil }
+
+func TestHTTP1KeepAliveRoutesEachOrigin(t *testing.T) {
+	tunnel := tunnelFunc(func(conn net.Conn, metadata *C.Metadata) {
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		for {
+			req, err := http.ReadRequest(reader)
+			if err != nil {
+				return
+			}
+			req.Body.Close()
+			body := metadata.RemoteAddress()
+			if _, err := fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body); err != nil {
+				return
+			}
+		}
+	})
+	client, server := net.Pipe()
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(3 * time.Second))
+	go mitm.HandleConn(server, &C.Metadata{Host: "one.example", DstPort: 80}, tunnel, &mitm.Option{Handler: mitm.NoopHandler{}})
+
+	reader := bufio.NewReader(client)
+	for _, host := range []string{"one.example", "two.example", "[::1]"} {
+		if _, err := fmt.Fprintf(client, "GET / HTTP/1.1\r\nHost: %s\r\n\r\n", host); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(reader, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || string(body) != host+":80" {
+			t.Fatalf("request for %s reached %q: %v", host, body, err)
+		}
+	}
+}
+
+func TestHTTP1LocalResponseClosesConnection(t *testing.T) {
+	rule, err := rewrite.ParseRewrite(rewrite.RawMitmRule{Url: ".*", Action: C.MitmRejectDict})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(2 * time.Second))
+	go mitm.HandleConn(server, &C.Metadata{}, nil, &mitm.Option{
+		Handler: rewrite.NewHandler(rewrite.NewRewriteRules([]C.Rewrite{rule}, nil)),
+	})
+	if _, err := io.WriteString(client, "POST / HTTP/1.1\r\nHost: one.example\r\nContent-Length: 3\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(client)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || string(body) != "{}" || !resp.Close {
+		t.Fatalf("unexpected local response: body %q, close %t, error %v", body, resp.Close, err)
+	}
+	if _, err := reader.ReadByte(); err != io.EOF {
+		t.Fatalf("expected EOF after Connection: close, got %v", err)
+	}
+}
+
+func TestHTTP1WebSocketUpgradePreservesBufferedData(t *testing.T) {
+	tunnel := tunnelFunc(func(conn net.Conn, _ *C.Metadata) {
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		req, err := http.ReadRequest(reader)
+		if err != nil || req.Header.Get("Upgrade") != "websocket" || req.Header.Get("X-Hop") != "" {
+			t.Errorf("upstream upgrade request %v, error %v", req, err)
+			return
+		}
+		if _, err := io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nup"); err != nil {
+			return
+		}
+		io.CopyN(conn, reader, 4)
+	})
+	client, server := net.Pipe()
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(3 * time.Second))
+	go mitm.HandleConn(server, &C.Metadata{Host: "one.example", DstPort: 80}, tunnel, &mitm.Option{Handler: mitm.NoopHandler{}})
+	const handshake = "GET /chat HTTP/1.1\r\nHost: one.example\r\nConnection: Upgrade\r\nConnection: X-Hop\r\nX-Hop: local\r\nUpgrade: websocket\r\n\r\n"
+	if _, err := io.WriteString(client, handshake+"ping"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(client)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusSwitchingProtocols || resp.Header.Get("Upgrade") != "websocket" || resp.Header.Get("Connection") != "Upgrade" {
+		t.Fatalf("unexpected upgrade response: %d %v", resp.StatusCode, resp.Header)
+	}
+	frames := make([]byte, len("upping"))
+	if _, err := io.ReadFull(reader, frames); err != nil || string(frames) != "upping" {
+		t.Fatalf("upgraded connection returned %q, error %v", frames, err)
+	}
+}
+
+func TestHTTP1ContinueAndRequestBodyRewrite(t *testing.T) {
+	pattern := "before"
+	rule, err := rewrite.ParseRewrite(rewrite.RawMitmRule{Url: ".*", Action: C.MitmRequestBody, Old: &pattern, New: "after"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel := tunnelFunc(func(conn net.Conn, _ *C.Metadata) {
+		defer conn.Close()
+		req, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		body, err := io.ReadAll(req.Body)
+		req.Body.Close()
+		if err != nil || string(body) != "after" || req.Header.Get("Accept-Encoding") != "identity" {
+			t.Errorf("upstream body %q, Accept-Encoding %q, error %v", body, req.Header.Get("Accept-Encoding"), err)
+		}
+		io.WriteString(conn, "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n")
+	})
+	client, server := net.Pipe()
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(3 * time.Second))
+	go mitm.HandleConn(server, &C.Metadata{}, tunnel, &mitm.Option{
+		Handler: rewrite.NewHandler(rewrite.NewRewriteRules([]C.Rewrite{rule}, nil)),
+	})
+	if _, err := io.WriteString(client, "POST / HTTP/1.1\r\nHost: one.example\r\nExpect: 100-continue\r\nContent-Length: 6\r\nContent-Type: text/plain\r\nAccept-Encoding: identity\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(client)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil || resp.StatusCode != http.StatusContinue {
+		t.Fatalf("expected 100 Continue, got %v, error %v", resp, err)
+	}
+	resp.Body.Close()
+	if _, err := io.WriteString(client, "before"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.ReadResponse(reader, nil)
+	if err != nil || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected the final 204, got %v, error %v", resp, err)
+	}
+	resp.Body.Close()
+}
 
 type fakeTunnel struct {
 	t *testing.T
@@ -290,9 +446,9 @@ func TestHandleHTTPSHTTP2ResponseBodyRewrite(t *testing.T) {
 	})
 
 	tlsConn := tls.Client(client, &tls.Config{
-		InsecureSkipVerify: true,
-		ServerName:         "example.com",
-		NextProtos:         []string{http.Http2NextProtoTLS},
+		RootCAs:    ca.GetCertPool(),
+		ServerName: "example.com",
+		NextProtos: []string{http.Http2NextProtoTLS},
 	})
 	if err = tlsConn.Handshake(); err != nil {
 		t.Fatal(err)

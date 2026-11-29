@@ -703,43 +703,32 @@ func getMitmConfig(conn *N.BufferedConn, metadata *C.Metadata) (*C.MitmConfig, m
 }
 
 func sniffMitmPrefilterHost(conn *N.BufferedConn) mitmPrefilterResult {
-	result := mitmPrefilterResult{}
 	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-	_, err := conn.Peek(1)
-	_ = conn.SetReadDeadline(time.Time{})
-	if err != nil {
-		return result
-	}
-
-	bufferedLen := conn.Buffered()
-	if bufferedLen == 0 {
-		return result
-	}
-	bytes, err := conn.Peek(bufferedLen)
-	if err != nil {
-		return result
-	}
-
-	tlsInfo, err := sniffer.SniffTLSInfo(bytes)
-	if length, ok := sniffer.NeedMoreDataLength(err); ok {
-		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-		bytes, err = conn.Peek(length)
-		_ = conn.SetReadDeadline(time.Time{})
-		if err == nil {
-			tlsInfo, err = sniffer.SniffTLSInfo(bytes)
+	defer conn.SetReadDeadline(time.Time{})
+	for want := 1; ; {
+		data, err := sniffer.PeekSniffData(conn, want)
+		if err != nil {
+			return mitmPrefilterResult{}
 		}
+		if data[0] == 0x16 {
+			var info *sniffer.TLSClientHelloInfo
+			info, err = sniffer.SniffTLSInfo(data)
+			if err == nil {
+				return mitmPrefilterResult{host: info.ServerName, encryptedSNI: info.EncryptedClientHello}
+			}
+		} else {
+			var host *string
+			host, err = sniffer.SniffHTTP(data)
+			if err == nil {
+				return mitmPrefilterResult{host: *host}
+			}
+		}
+		length, ok := sniffer.NeedMoreDataLength(err)
+		if !ok || length <= len(data) {
+			return mitmPrefilterResult{}
+		}
+		want = length
 	}
-	if err == nil {
-		result.host = tlsInfo.ServerName
-		result.encryptedSNI = tlsInfo.EncryptedClientHello
-		return result
-	}
-
-	host, err := sniffer.SniffHTTP(bytes)
-	if err == nil && host != nil {
-		result.host = *host
-	}
-	return result
 }
 
 func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err error) {

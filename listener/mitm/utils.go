@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/metacubex/http"
+	"golang.org/x/net/http/httpguts"
 )
 
 var (
@@ -64,8 +66,13 @@ func NewErrorResponse(req *http.Request, err error) *http.Response {
 }
 
 func ReadDecompressedBody(res *http.Response) ([]byte, error) {
+	return ReadDecompressedBodyLimit(res, math.MaxInt64)
+}
+
+// ReadDecompressedBodyLimit reads at most limit bytes of the decoded body.
+func ReadDecompressedBodyLimit(res *http.Response, limit int64) ([]byte, error) {
 	rBody := res.Body
-	if strings.EqualFold(res.Header.Get("Content-Encoding"), "gzip") {
+	if strings.EqualFold(strings.TrimSpace(res.Header.Get("Content-Encoding")), "gzip") {
 		gzReader, err := gzip.NewReader(rBody)
 		if err != nil {
 			return nil, err
@@ -73,7 +80,7 @@ func ReadDecompressedBody(res *http.Response) ([]byte, error) {
 		defer gzReader.Close()
 		rBody = gzReader
 	}
-	return io.ReadAll(rBody)
+	return io.ReadAll(io.LimitReader(rBody, limit))
 }
 
 func removeProxyHeaders(header http.Header) {
@@ -86,17 +93,17 @@ func removeHopByHopHeaders(header http.Header) {
 	removeProxyHeaders(header)
 
 	header.Del("TE")
-	header.Del("Trailers")
+	header.Del("Trailer")
+	header.Del("Keep-Alive")
 	header.Del("Transfer-Encoding")
 	header.Del("Upgrade")
 
-	connections := header.Get("Connection")
+	connections := header.Values("Connection")
 	header.Del("Connection")
-	if connections == "" {
-		return
-	}
-	for _, h := range strings.Split(connections, ",") {
-		header.Del(strings.TrimSpace(h))
+	for _, connection := range connections {
+		for _, h := range strings.Split(connection, ",") {
+			header.Del(strings.TrimSpace(h))
+		}
 	}
 }
 
@@ -121,15 +128,13 @@ func removeExtraHTTPHostPort(req *http.Request) {
 	req.URL.Host = host
 }
 
-func isWebsocketRequest(req *http.Request) bool {
-	for _, header := range req.Header["Connection"] {
-		for _, elm := range strings.Split(header, ",") {
-			if strings.EqualFold(strings.TrimSpace(elm), "Upgrade") && strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
-				return true
-			}
-		}
-	}
-	return false
+func isWebsocketUpgrade(header http.Header) bool {
+	return httpguts.HeaderValuesContainsToken(header.Values("Connection"), "Upgrade") && strings.EqualFold(header.Get("Upgrade"), "websocket")
+}
+
+func setWebsocketUpgrade(header http.Header) {
+	header.Set("Connection", "Upgrade")
+	header.Set("Upgrade", "websocket")
 }
 
 func isHTTPTraffic(buf []byte) bool {

@@ -123,6 +123,25 @@ func TestDomainSetBuilderLifecycle(t *testing.T) {
 	assert.Nil(t, builder.Build())
 }
 
+func TestDomainSetBuilderSuffixInsertAllocations(t *testing.T) {
+	domains := make([]string, 256)
+	for i := range domains {
+		domains[i] = "+.service" + strconv.Itoa(i) + ".example.com"
+	}
+	allocs := testing.AllocsPerRun(10, func() {
+		var builder trie.DomainSetBuilder
+		for _, domain := range domains {
+			if err := builder.Insert(domain); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	// Allow one reversed key per domain plus growth of the string slice.
+	if allocs > float64(len(domains))*1.5 {
+		t.Fatalf("inserting %d suffix patterns allocated %.0f objects", len(domains), allocs)
+	}
+}
+
 func TestDomainSetComplexWildcard(t *testing.T) {
 	tree := trie.New[struct{}]()
 	var builder trie.DomainSetBuilder
@@ -229,7 +248,7 @@ func TestDomainSetCase(t *testing.T) {
 func TestDomainSetUnicode(t *testing.T) {
 	tree := trie.New[struct{}]()
 	var builder trie.DomainSetBuilder
-	for _, domain := range []string{"中文.example", "+.测试.cn"} {
+	for _, domain := range []string{"中文.example", "+.测试.cn", "+.KELVİN.世界"} {
 		assert.NoError(t, tree.Insert(domain, struct{}{}))
 		assert.NoError(t, builder.Insert(domain))
 	}
@@ -238,6 +257,8 @@ func TestDomainSetUnicode(t *testing.T) {
 	assert.NotNil(t, set)
 	assert.True(t, set.Has("中文.example"))
 	assert.True(t, set.Has("www.测试.cn"))
+	assert.True(t, set.Has("kelvin.世界"))
+	assert.True(t, set.Has("www.kelvin.世界"))
 	assert.False(t, set.Has("日本語.example"))
 }
 

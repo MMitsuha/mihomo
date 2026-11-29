@@ -7,6 +7,7 @@ import (
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/geodata/router"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -53,6 +54,9 @@ func SetSiteMatcher(newMatcher string) {
 func Verify(name string) error {
 	switch name {
 	case C.GeositeName:
+		if features.WithLowMemory {
+			return verifySiteFile(name)
+		}
 		_, err := LoadGeoSiteMatcher("CN")
 		return err
 	case C.GeoipName:
@@ -63,10 +67,19 @@ func Verify(name string) error {
 	}
 }
 
-var loadGeoSiteMatcherListSF = singleflight.Group[[]*router.Domain]{StoreResult: true}
+var loadGeoSiteMatcherListSF = singleflight.Group[[]*router.Domain]{StoreResult: !features.WithLowMemory}
 var loadGeoSiteMatcherSF = singleflight.Group[router.DomainMatcher]{StoreResult: true}
 
 func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
+	return loadGeoSiteMatcher(countryCode, false)
+}
+
+// PrepareGeoSiteMatcher records a rule's dependency during configuration load.
+func PrepareGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
+	return loadGeoSiteMatcher(countryCode, true)
+}
+
+func loadGeoSiteMatcher(countryCode string, forRule bool) (router.DomainMatcher, error) {
 	if countryCode == "" {
 		return nil, fmt.Errorf("country code could not be empty")
 	}
@@ -94,8 +107,42 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 	if !attrs.IsEmpty() {
 		matcherName += "@" + attrs.String()
 	}
+	if forRule {
+		loadGeoSiteMatcherSF.Keep(matcherName)
+		if !features.WithLowMemory {
+			loadGeoSiteMatcherListSF.Keep(listName)
+		}
+	}
 	matcher, err, shared := loadGeoSiteMatcherSF.Do(matcherName, func() (router.DomainMatcher, error) {
 		log.Infoln("Load GeoSite rule: %s", matcherName)
+		if attrs.IsEmpty() && len(parts) > 1 {
+			log.Warnln("empty attribute list: %s", countryCode)
+		}
+		if features.WithLowMemory && geoSiteMatcher == "succinct" {
+			impl, err := getGeoDataLoaderImplementation(geoLoaderName)
+			if err != nil {
+				return nil, err
+			}
+			if l, ok := impl.(interface {
+				VisitGeoSite(string, string, func(*router.Domain) error) error
+			}); ok {
+				var builder router.SuccinctMatcherBuilder
+				err := l.VisitGeoSite(C.GeositeName, listName, func(d *router.Domain) error {
+					if attrs.Match(d) {
+						return builder.Add(d)
+					}
+					return nil
+				})
+				if err != nil {
+					return nil, err
+				}
+				matcher := builder.Build()
+				if !attrs.IsEmpty() && matcher.Count() == 0 {
+					log.Warnln("attribute match no rule: geosite: %s", countryCode)
+				}
+				return matcher, nil
+			}
+		}
 		domains, err, shared := loadGeoSiteMatcherListSF.Do(listName, func() ([]*router.Domain, error) {
 			geoLoader, err := GetGeoDataLoader(geoLoaderName)
 			if err != nil {
@@ -110,11 +157,7 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 			return nil, err
 		}
 
-		if attrs.IsEmpty() {
-			if strings.Contains(countryCode, "@") {
-				log.Warnln("empty attribute list: %s", countryCode)
-			}
-		} else {
+		if !attrs.IsEmpty() {
 			filteredDomains := make([]*router.Domain, 0, len(domains))
 			hasAttrMatched := false
 			for _, domain := range domains {
@@ -156,6 +199,15 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 var loadGeoIPMatcherSF = singleflight.Group[router.IPMatcher]{StoreResult: true}
 
 func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
+	return loadGeoIPMatcher(country, false)
+}
+
+// PrepareGeoIPMatcher records a rule's dependency during configuration load.
+func PrepareGeoIPMatcher(country string) (router.IPMatcher, error) {
+	return loadGeoIPMatcher(country, true)
+}
+
+func loadGeoIPMatcher(country string, forRule bool) (router.IPMatcher, error) {
 	if len(country) == 0 {
 		return nil, fmt.Errorf("country code could not be empty")
 	}
@@ -166,6 +218,9 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 		country = country[1:]
 	}
 	country = strings.ToLower(country)
+	if forRule {
+		loadGeoIPMatcherSF.Keep(country)
+	}
 
 	matcher, err, shared := loadGeoIPMatcherSF.Do(country, func() (router.IPMatcher, error) {
 		log.Infoln("Load GeoIP rule: %s", country)
@@ -195,6 +250,20 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 func ClearGeoSiteCache() {
 	loadGeoSiteMatcherListSF.Reset()
 	loadGeoSiteMatcherSF.Reset()
+}
+
+// BeginMatcherUpdate keeps shared matchers available while new rules are
+// constructed. Commit after providers finish loading, or roll back on error.
+// Configuration loads must be serialized by the caller.
+func BeginMatcherUpdate() func(commit bool) {
+	finishSite := loadGeoSiteMatcherSF.BeginCacheUpdate()
+	finishIP := loadGeoIPMatcherSF.BeginCacheUpdate()
+	finishLists := loadGeoSiteMatcherListSF.BeginCacheUpdate()
+	return func(commit bool) {
+		finishSite(commit)
+		finishIP(commit)
+		finishLists(commit)
+	}
 }
 
 func ClearGeoIPCache() {

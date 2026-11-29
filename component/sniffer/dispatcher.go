@@ -26,6 +26,19 @@ var (
 // while keeping lengths read from untrusted protocol headers bounded.
 const maxSniffBufferSize = 64 * 1024
 
+// PeekSniffData waits for the requested prefix and returns all bytes already
+// buffered. The caller owns the read deadline and the connection.
+func PeekSniffData(conn *N.BufferedConn, want int) ([]byte, error) {
+	if want > maxSniffBufferSize && want > conn.Buffered() {
+		return nil, bufio.ErrBufferFull
+	}
+	conn.Grow(want)
+	if _, err := conn.Peek(want); err != nil {
+		return nil, err
+	}
+	return conn.Peek(conn.Buffered())
+}
+
 type Dispatcher struct {
 	enable          bool
 	sniffers        []configuredSniffer
@@ -238,15 +251,8 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 	deadline := time.Now().Add(1 * time.Second)
 	want := conn.Buffered()
 	for len(candidates) > 0 {
-		// Reject an unmet oversized request before Grow or Peek. Otherwise Peek
-		// fills the bounded buffer before reporting that the request cannot fit.
-		if want > maxSniffBufferSize && want > conn.Buffered() {
-			return "", SnifferConfig{}, bufio.ErrBufferFull
-		}
-		conn.Grow(want)
-
 		_ = conn.SetReadDeadline(deadline)
-		_, err = conn.Peek(want)
+		data, err := PeekSniffData(conn, want)
 		_ = conn.SetReadDeadline(time.Time{})
 		if err != nil {
 			// Initial data was received, so leave the connection open for the caller
@@ -254,10 +260,6 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 			log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
 			return "", SnifferConfig{}, err
 		}
-
-		// The first Peek may buffer more than requested. Everything reported by
-		// Buffered is already available, so this second Peek cannot read or fail.
-		data, _ := conn.Peek(conn.Buffered())
 
 		// Compact the active set in place. A candidate remains active only while
 		// it has a larger input requirement; permanent failures and

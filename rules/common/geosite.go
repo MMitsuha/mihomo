@@ -73,9 +73,9 @@ func NewGEOSITE(country string, adapter string) (*GEOSITE, error) {
 		adapter: adapter,
 	}
 
-	matcher, err := geoSite.GetDomainMatcher() // test load
+	matcher, err := geodata.PrepareGeoSiteMatcher(country)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load GeoSite data error, %w", err)
 	}
 
 	log.Infoln("Finished initial GeoSite rule %s => %s, records: %d", country, adapter, matcher.Count())

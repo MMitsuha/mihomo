@@ -30,39 +30,35 @@ type DomainTrie[T any] struct {
 // as well as for misplaced wildcards (see below). The error describes why the
 // invalid Clash-style domain pattern was rejected.
 func ValidAndSplitDomain(domain string) ([]string, error) {
-	originalDomain := domain
+	domain, err := normalizeDomain(domain)
+	if err != nil {
+		return nil, err
+	}
+	return strings.Split(domain, domainStep), nil
+}
+
+func normalizeDomain(domain string) (string, error) {
 	if domain == "" {
-		return nil, invalidDomainError(originalDomain, "domain is empty")
+		return "", invalidDomainError(domain, "domain is empty")
 	}
 
 	// A trailing dot would produce an empty final segment; reject it up front.
 	if domain[len(domain)-1] == '.' {
-		return nil, invalidDomainError(originalDomain, "trailing dot is not allowed")
+		return "", invalidDomainError(domain, "trailing dot is not allowed")
 	}
 	// Reject leading/trailing whitespace (a common copy-paste artifact) so it
 	// isn't silently baked into a label.
 	if r, _ := utf8.DecodeRuneInString(domain); unicode.IsSpace(r) {
-		return nil, invalidDomainError(originalDomain, "leading whitespace is not allowed")
+		return "", invalidDomainError(domain, "leading whitespace is not allowed")
 	}
 	if r, _ := utf8.DecodeLastRuneInString(domain); unicode.IsSpace(r) {
-		return nil, invalidDomainError(originalDomain, "trailing whitespace is not allowed")
+		return "", invalidDomainError(domain, "trailing whitespace is not allowed")
 	}
 
-	domain = strings.ToLower(domain)
-	parts := strings.Split(domain, domainStep)
-	// A single part must be non-empty (rejects ""); for multi-part domains every
-	// segment after the first must be non-empty (rejects "a..b", "a.", ".."),
-	// while an empty first segment is allowed as the ".example.com" dot-wildcard.
-	if len(parts) == 1 {
-		if parts[0] == "" {
-			return nil, invalidDomainError(originalDomain, "domain is empty")
-		}
-	} else {
-		for i, part := range parts[1:] {
-			if part == "" {
-				return nil, invalidDomainError(originalDomain, fmt.Sprintf("label %d is empty", i+2))
-			}
-		}
+	// A leading dot is a suffix wildcard. Any other empty label is invalid.
+	if i := strings.Index(domain, ".."); i >= 0 {
+		label := strings.Count(domain[:i], domainStep) + 2
+		return "", invalidDomainError(domain, fmt.Sprintf("label %d is empty", label))
 	}
 
 	// Validate wildcard placement so that DomainTrie.Search (treats a stray
@@ -73,23 +69,28 @@ func ValidAndSplitDomain(domain string) ([]string, error) {
 	//     "+" anywhere else, is rejected.
 	//   - wildcard "*" is only valid as a whole segment; a partial wildcard such
 	//     as "*a" or "a*b" is rejected.
-	for i, part := range parts {
+	for labels, i := domain, 1; ; i++ {
+		part, rest, more := strings.Cut(labels, domainStep)
 		if strings.Contains(part, complexWildcard) {
 			switch {
 			case part != complexWildcard:
-				return nil, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must occupy the entire label %d", complexWildcard, i+1))
-			case i != 0:
-				return nil, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard is only allowed in the first label", complexWildcard))
-			case len(parts) == 1:
-				return nil, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must be followed by another label", complexWildcard))
+				return "", invalidDomainError(domain, fmt.Sprintf("%q wildcard must occupy the entire label %d", complexWildcard, i))
+			case i != 1:
+				return "", invalidDomainError(domain, fmt.Sprintf("%q wildcard is only allowed in the first label", complexWildcard))
+			case !more:
+				return "", invalidDomainError(domain, fmt.Sprintf("%q wildcard must be followed by another label", complexWildcard))
 			}
 		}
 		if strings.Contains(part, wildcard) && part != wildcard {
-			return nil, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must occupy the entire label %d", wildcard, i+1))
+			return "", invalidDomainError(domain, fmt.Sprintf("%q wildcard must occupy the entire label %d", wildcard, i))
 		}
+		if !more {
+			break
+		}
+		labels = rest
 	}
 
-	return parts, nil
+	return strings.ToLower(domain), nil
 }
 
 func invalidDomainError(domain, reason string) error {

@@ -220,9 +220,9 @@ func NewGEOIP(country string, adapter string, isSrc, noResolveIP bool) (*GEOIP, 
 	}
 
 	if geodata.GeodataMode() {
-		geoIPMatcher, err := geoip.getIPMatcher() // test load
+		geoIPMatcher, err := geodata.PrepareGeoIPMatcher(country)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("[GeoIP] %w", err)
 		}
 		log.Infoln("Finished initial GeoIP rule %s => %s, records: %d", country, adapter, geoIPMatcher.Count())
 	}

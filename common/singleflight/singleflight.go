@@ -73,8 +73,9 @@ type call[T any] struct {
 // Group represents a class of work and forms a namespace in
 // which units of work can be executed with duplicate suppression.
 type Group[T any] struct {
-	mu sync.Mutex          // protects m
-	m  map[string]*call[T] // lazily initialized
+	mu   sync.Mutex          // protects m
+	m    map[string]*call[T] // lazily initialized
+	keep map[string]struct{} // keys referenced by a configuration being loaded
 
 	StoreResult bool
 }
@@ -221,4 +222,41 @@ func (g *Group[T]) Reset() {
 	g.mu.Lock()
 	g.m = nil
 	g.mu.Unlock()
+}
+
+// BeginCacheUpdate lets a caller replace the set of cached results without
+// losing a working configuration on error. The caller serializes updates.
+// Ordinary Do calls can continue throughout the update.
+func (g *Group[T]) BeginCacheUpdate() func(commit bool) {
+	g.mu.Lock()
+	previous := make(map[string]struct{}, len(g.m))
+	for key := range g.m {
+		previous[key] = struct{}{}
+	}
+	g.keep = make(map[string]struct{})
+	g.mu.Unlock()
+
+	return func(commit bool) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		keep := previous
+		if commit {
+			keep = g.keep
+		}
+		for key := range g.m {
+			if _, ok := keep[key]; !ok {
+				delete(g.m, key)
+			}
+		}
+		g.keep = nil
+	}
+}
+
+// Keep marks a result as needed after the current cache update commits.
+func (g *Group[T]) Keep(key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.keep != nil {
+		g.keep[key] = struct{}{}
+	}
 }
