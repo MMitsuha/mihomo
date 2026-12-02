@@ -33,6 +33,17 @@ func (h *Handler) HandleRequest(session *mitm.Session) (*http.Request, *http.Res
 		return nil, nil
 	}
 
+	if script, ok := rule.(*scriptRule); ok {
+		changed, err := rewriteScriptRequest(request, script.program)
+		if err != nil {
+			return nil, session.NewResponse(http.StatusBadRequest, nil)
+		}
+		if changed {
+			return request, nil
+		}
+		return nil, nil
+	}
+
 	log.Infoln("[MITM] %s <- request %s", rule.RuleType().String(), request.URL.String())
 
 	var response *http.Response
@@ -93,7 +104,20 @@ func (h *Handler) HandleResponse(session *mitm.Session) *http.Response {
 	request := session.Request()
 	response := session.Response()
 	rule, _, found := h.matchRewriteRule(request.URL.String(), false)
-	if !found || rule.RuleRegx() == nil {
+	if !found {
+		return nil
+	}
+	if script, ok := rule.(*scriptRule); ok {
+		changed, err := rewriteScriptResponse(request, response, script.program)
+		if err != nil {
+			return session.NewErrorResponse(err)
+		}
+		if changed {
+			return response
+		}
+		return nil
+	}
+	if rule.RuleRegx() == nil {
 		return nil
 	}
 
@@ -200,10 +224,10 @@ func readRewriteBody(r io.Reader) ([]byte, error) {
 
 // Keep a replayable wire body until a replacement succeeds. For oversized
 // input the caller owns the original stream and can continue reading it.
-func rewriteBody(body *io.ReadCloser, length int64, encoding string, rule C.Rewrite) (size int64, changed bool, err error) {
+func snapshotRewriteBody(body *io.ReadCloser, length int64, encoding string) ([]byte, bool, error) {
 	original := *body
 	if original == nil {
-		return 0, false, io.ErrUnexpectedEOF
+		return nil, false, io.ErrUnexpectedEOF
 	}
 	wire, err := readRewriteBody(original)
 	if err == nil && len(wire) > maxRewriteBodySize {
@@ -211,28 +235,37 @@ func rewriteBody(body *io.ReadCloser, length int64, encoding string, rule C.Rewr
 			io.Reader
 			io.Closer
 		}{io.MultiReader(bytes.NewReader(wire), original), original}
-		return 0, false, nil
+		return nil, false, nil
 	}
 	_ = original.Close()
 	*body = http.NoBody
 	if err != nil {
-		return 0, false, err
+		return nil, false, err
 	}
 	if length >= 0 && int64(len(wire)) != length {
-		return 0, false, io.ErrUnexpectedEOF
+		return nil, false, io.ErrUnexpectedEOF
 	}
 	*body = io.NopCloser(bytes.NewReader(wire))
 	decoded := wire
 	if encoding == "gzip" {
 		gz, err := gzip.NewReader(bytes.NewReader(wire))
 		if err != nil {
-			return 0, false, nil
+			return nil, false, nil
 		}
 		decoded, err = readRewriteBody(gz)
 		_ = gz.Close()
 		if err != nil || len(decoded) > maxRewriteBodySize {
-			return 0, false, nil
+			return nil, false, nil
 		}
+	}
+
+	return decoded, true, nil
+}
+
+func rewriteBody(body *io.ReadCloser, length int64, encoding string, rule C.Rewrite) (size int64, changed bool, err error) {
+	decoded, ok, err := snapshotRewriteBody(body, length, encoding)
+	if !ok {
+		return 0, false, err
 	}
 
 	text := string(decoded)

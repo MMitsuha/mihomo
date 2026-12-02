@@ -23,7 +23,7 @@ func ParseRewriteRules(lines []RawMitmRule) (*RewriteRules, error) {
 			return nil, fmt.Errorf("mitm.rules[%d].%w", idx, err)
 		}
 		switch rule.RuleType() {
-		case C.MitmResponseHeader, C.MitmResponseBody:
+		case C.MitmResponseHeader, C.MitmResponseBody, C.MitmResponseJS:
 			rules.response = append(rules.response, rule)
 		default:
 			rules.request = append(rules.request, rule)
@@ -44,6 +44,12 @@ func ParseRewrite(line RawMitmRule) (C.Rewrite, error) {
 	)
 
 	switch line.Action {
+	case C.MitmRequestJS, C.MitmResponseJS:
+		program, err := compileScript(line.Script)
+		if err != nil {
+			return nil, fmt.Errorf("script: %w", err)
+		}
+		return &scriptRule{RewriteRule: NewRewriteRule(urlRegx, line.Action, nil, ""), program: program}, nil
 	case C.Mitm302, C.Mitm307:
 		rulePayload = line.New
 	case C.MitmRequestHeader, C.MitmResponseHeader, C.MitmRequestBody, C.MitmResponseBody:
