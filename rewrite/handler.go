@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"io"
 	"net/textproto"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -26,6 +27,13 @@ func NewHandler(rules C.RewriteRule) *Handler {
 	return &Handler{rules: rules}
 }
 
+func logHost(u *url.URL) string {
+	if u == nil {
+		return "<unknown>"
+	}
+	return mitm.LogHostname(u.Hostname())
+}
+
 func (h *Handler) HandleRequest(session *mitm.Session) (*http.Request, *http.Response) {
 	request := session.Request()
 	rule, sub, found := h.matchRewriteRule(request.URL.String(), true)
@@ -44,7 +52,7 @@ func (h *Handler) HandleRequest(session *mitm.Session) (*http.Request, *http.Res
 		return nil, nil
 	}
 
-	log.Infoln("[MITM] %s <- request %s", rule.RuleType().String(), request.URL.String())
+	log.Infoln("[MITM] request matched %s host=%s", rule.RuleType(), logHost(request.URL))
 
 	var response *http.Response
 	switch rule.RuleType() {
@@ -121,7 +129,7 @@ func (h *Handler) HandleResponse(session *mitm.Session) *http.Response {
 		return nil
 	}
 
-	log.Infoln("[MITM] %s <- response %s", rule.RuleType().String(), request.URL.String())
+	log.Infoln("[MITM] response matched %s host=%s", rule.RuleType(), logHost(request.URL))
 
 	switch rule.RuleType() {
 	case C.MitmResponseHeader:

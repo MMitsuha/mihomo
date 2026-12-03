@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"errors"
 	"io"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,6 +15,29 @@ import (
 
 	"github.com/metacubex/http"
 )
+
+func TestLogHost(t *testing.T) {
+	u, err := url.Parse("https://user:password@widgets.test:8443/private?token=secret#fragment")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		url  *url.URL
+		want string
+	}{
+		{u, "widgets.test"},
+		{&url.URL{Host: "[fe80::1%en0]:443"}, "fe80::1"},
+		{&url.URL{Host: "猫.example"}, "xn--z7x.example"},
+		{&url.URL{Host: "user@widgets.test"}, "<unknown>"},
+		{&url.URL{Host: "host\nfake-event"}, "<unknown>"},
+		{&url.URL{Host: strings.Repeat("a", 255)}, "<unknown>"},
+		{nil, "<unknown>"},
+	} {
+		if got := logHost(tc.url); got != tc.want {
+			t.Errorf("logHost(%v) = %q, want %q", tc.url, got, tc.want)
+		}
+	}
+}
 
 func TestRewriteUsesOriginalMatchPositions(t *testing.T) {
 	for _, tc := range []struct{ pattern, input, replacement, want string }{

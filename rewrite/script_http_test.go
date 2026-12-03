@@ -8,9 +8,57 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/metacubex/http"
+	"github.com/metacubex/mihomo/log"
 )
+
+func TestScriptExecutionLog(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, script, outcome string
+		level                         log.LogLevel
+	}{
+		{"applied", "request-js", `m.method = "PUT"; return m`, "applied changes", log.INFO},
+		{"unchanged", "response-js", "return m", "completed without changes", log.INFO},
+		{"exception", "request-js", "throw m.body", "JavaScript execution failed", log.WARNING},
+		{"timeout", "response-js", "while (true) {}", "JavaScript execution timed out", log.WARNING},
+		{"invalid", "response-js", `m.status = 799; return m`, "rejected: disallowed response URL or status", log.WARNING},
+		{"skipped", "request-js", "return m", "skipped: unsupported request", log.DEBUG},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := testScriptRequest(t, "private body")
+			req.URL.Host = "log.example"
+			req.URL.RawQuery = "token=secret"
+			req.Header.Set("Authorization", "secret")
+			if tc.name == "skipped" {
+				req.Method = http.MethodConnect
+			}
+			program := httpScript(t, tc.script)
+			sub := log.Subscribe()
+			defer log.UnSubscribe(sub)
+			var err error
+			if tc.action == "request-js" {
+				_, err = rewriteScriptRequest(req, program)
+			} else {
+				res := &http.Response{StatusCode: 200, Header: req.Header.Clone(), Body: http.NoBody}
+				_, err = rewriteScriptResponse(req, res, program)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "[MITM] " + tc.action + " log.example: " + tc.outcome
+			select {
+			case event := <-sub:
+				if event.LogLevel != tc.level || event.Payload != want {
+					t.Fatalf("expected %s %q, got %+v", tc.level, want, event)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("missing log %q", want)
+			}
+		})
+	}
+}
 
 func httpScript(t *testing.T, body string) *scriptProgram {
 	t.Helper()
@@ -159,29 +207,75 @@ func TestScriptResponseWithoutBody(t *testing.T) {
 	}
 }
 
+func holdScriptSlots(t *testing.T, count int) func() {
+	t.Helper()
+	held := 0
+	for i := 0; i < count; i++ {
+		if !reserveScriptSlot(context.Background()) {
+			for ; held > 0; held-- {
+				releaseScriptSlot()
+			}
+			t.Fatalf("could not reserve script slot %d of %d", i+1, count)
+		}
+		held++
+	}
+	return func() {
+		for ; held > 0; held-- {
+			releaseScriptSlot()
+		}
+	}
+}
+
 func TestScriptSlotPreservesQueuedStreams(t *testing.T) {
 	program := httpScript(t, `m.body = "updated"; return m`)
 	req := testScriptRequest(t, "original")
-	if !reserveScriptSlot(req.Context()) {
-		t.Fatal("could not reserve the script slot")
-	}
-	func() {
-		defer releaseScriptSlot()
-		original := req.Body
-		changed, err := rewriteScriptRequest(req, program)
-		if err != nil || changed || req.Body != original {
-			t.Fatal("queued request consumed its body")
-		}
-		ctx, cancel := context.WithCancel(req.Context())
-		cancel()
-		res := &http.Response{StatusCode: 200, Header: req.Header.Clone(), Body: original, ContentLength: req.ContentLength}
-		changed, err = rewriteScriptResponse(req.WithContext(ctx), res, program)
-		if err != nil || changed || res.Body != original {
-			t.Fatal("canceled response consumed its body")
-		}
-	}()
+	release := holdScriptSlots(t, scriptSlotCount)
+	defer release()
+
+	original := req.Body
 	changed, err := rewriteScriptRequest(req, program)
+	if err != nil || changed || req.Body != original {
+		t.Fatal("queued request consumed its body")
+	}
+	ctx, cancel := context.WithCancel(req.Context())
+	cancel()
+	res := &http.Response{StatusCode: 200, Header: req.Header.Clone(), Body: original, ContentLength: req.ContentLength}
+	changed, err = rewriteScriptResponse(req.WithContext(ctx), res, program)
+	if err != nil || changed || res.Body != original {
+		t.Fatal("canceled response consumed its body")
+	}
+
+	release()
+	changed, err = rewriteScriptRequest(req, program)
 	if err != nil || !changed {
 		t.Fatalf("slot was not reusable: changed %t, error %v", changed, err)
 	}
+}
+
+func TestScriptSlotLimit(t *testing.T) {
+	held := 0
+	defer func() {
+		for ; held > 0; held-- {
+			releaseScriptSlot()
+		}
+	}()
+	for i := 0; i < scriptSlotCount; i++ {
+		if !reserveScriptSlot(context.Background()) {
+			t.Fatalf("could not reserve script slot %d of %d", i+1, scriptSlotCount)
+		}
+		held++
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if reserveScriptSlot(ctx) {
+		t.Fatal("reserved more script slots than the limit")
+	}
+
+	releaseScriptSlot()
+	held--
+	if !reserveScriptSlot(context.Background()) {
+		t.Fatal("released slot was not reusable")
+	}
+	held++
 }

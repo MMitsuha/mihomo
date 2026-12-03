@@ -3,6 +3,7 @@ package mitm
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"github.com/metacubex/http"
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/tls"
 )
 
@@ -35,6 +37,7 @@ func HandleConn(c net.Conn, metadata *C.Metadata, tunnel C.Tunnel, opt *Option) 
 		return
 	}
 	http2 := connState != nil && connState.NegotiatedProtocol == http.Http2NextProtoTLS
+	host := LogHostname(metadata.String())
 	if connState == nil {
 		http2 = isBufferedHTTP2(conn)
 	}
@@ -42,15 +45,18 @@ func HandleConn(c net.Conn, metadata *C.Metadata, tunnel C.Tunnel, opt *Option) 
 		request := rawRelayRequest(metadata, connState)
 		upstream, err := dialRelayConn(request, sourceAddr, metadata, tunnel)
 		if err != nil {
+			log.Warnln("[MITM] upstream relay failed host=%s", host)
 			opt.Handler.HandleError(&Session{request: request}, err)
 			return
 		}
+		log.Infoln("[MITM] relaying non-HTTP connection host=%s tls=%t", host, connState != nil)
 		N.Relay(upstream, conn)
 		return
 	}
 
 	transport, err := newServerTransport(sourceAddr, metadata, tunnel, http2)
 	if err != nil {
+		log.Warnln("[MITM] upstream transport setup failed host=%s", host)
 		opt.Handler.HandleError(nil, err)
 		return
 	}
@@ -58,8 +64,10 @@ func HandleConn(c net.Conn, metadata *C.Metadata, tunnel C.Tunnel, opt *Option) 
 
 	p := httpProxy{state: connState, source: sourceAddr, metadata: metadata, handler: opt.Handler, upstream: transport}
 	if http2 {
+		log.Infoln("[MITM] serving HTTP/2 host=%s tls=%t", host, connState != nil)
 		p.serveHTTP2(conn)
 	} else {
+		log.Infoln("[MITM] serving HTTP/1.x host=%s tls=%t", host, connState != nil)
 		p.serveHTTP1(conn)
 	}
 }
@@ -76,12 +84,21 @@ func prepareClientConn(conn *N.BufferedConn, metadata *C.Metadata, opt *Option) 
 	}
 
 	if opt.Authority == nil {
+		log.Warnln("[MITM] TLS setup failed host=%s: certificate authority unavailable", LogHostname(metadata.String()))
 		return conn, nil, fmt.Errorf("MITM certificate authority is unavailable")
 	}
 	tlsConn := tls.Server(conn, opt.Authority.NewTLSConfigForHost(metadata.String()))
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTLSTimeout)
 	defer cancel()
 	if err = tlsConn.HandshakeContext(ctx); err != nil {
+		// A remote TLS alert carries a protocol-defined reason. Other handshake
+		// errors can quote peer-supplied data, so keep their text out of logs.
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && opErr.Op == "remote error" {
+			log.Warnln("[MITM] TLS handshake failed host=%s: %s", LogHostname(metadata.String()), opErr.Err)
+		} else {
+			log.Warnln("[MITM] TLS handshake failed host=%s", LogHostname(metadata.String()))
+		}
 		return conn, nil, fmt.Errorf("handshake failed: %w", err)
 	}
 

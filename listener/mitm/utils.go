@@ -14,12 +14,29 @@ import (
 
 	"github.com/metacubex/http"
 	"golang.org/x/net/http/httpguts"
+	"golang.org/x/net/idna"
 )
 
 var (
 	ErrInvalidResponse = errors.New("invalid response")
 	ErrInvalidURL      = errors.New("invalid URL")
 )
+
+// LogHostname formats a destination for diagnostics without allowing raw
+// authority strings, IPv6 zone identifiers or control characters into logs.
+func LogHostname(host string) string {
+	if host == "" || len(host) > 254 {
+		return "<unknown>"
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.WithZone("").String()
+	}
+	name, err := idna.Lookup.ToASCII(host)
+	if err != nil || name == "" || len(name) > 254 {
+		return "<unknown>"
+	}
+	return name
+}
 
 func NewResponse(code int, body io.Reader, req *http.Request) *http.Response {
 	var length int64 = -1

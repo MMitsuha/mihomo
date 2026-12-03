@@ -60,7 +60,7 @@ func (p *scriptProgram) run(input scriptMessage) (scriptMessage, error) {
 	}
 	data, err := json.Marshal(input)
 	if err != nil {
-		return scriptMessage{}, err
+		return scriptMessage{}, errors.New("JavaScript input could not be encoded")
 	}
 
 	vm := quickjs.New(quickjs.WithMemoryLimit(scriptHeapLimit), quickjs.WithMaxCallDepth(256), quickjs.WithoutCodeGeneration())
@@ -72,17 +72,27 @@ func (p *scriptProgram) run(input scriptMessage) (scriptMessage, error) {
 		return scriptMessage{}, errors.New("JavaScript initialization failed")
 	}
 	fn, err := vm.RunProgramContext(ctx, p.code)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return scriptMessage{}, errScriptTimeout
+	}
 	if err != nil || fn.Kind() != quickjs.KindFunction {
 		return scriptMessage{}, errors.New("JavaScript did not initialize rewrite(message)")
 	}
 	value, err := bridge.CallContext(ctx, fn, string(data))
-	if err != nil || value.Kind() != quickjs.KindString {
-		return scriptMessage{}, errors.New("JavaScript did not return a message within execution limits")
+	if errors.Is(err, context.DeadlineExceeded) {
+		return scriptMessage{}, errScriptTimeout
+	}
+	if err != nil {
+		return scriptMessage{}, errors.New("JavaScript execution failed")
+	}
+	if value.Kind() != quickjs.KindString {
+		return scriptMessage{}, errScriptMessage
 	}
 	return decodeScriptMessage(value.String(), input.Method != "")
 }
 
 var errScriptMessage = errors.New("JavaScript returned an invalid message")
+var errScriptTimeout = errors.New("JavaScript execution timed out")
 
 func decodeScriptMessage(data string, isRequest bool) (scriptMessage, error) {
 	// Pointers distinguish absent and null fields from valid empty strings.

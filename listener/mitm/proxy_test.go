@@ -16,6 +16,7 @@ import (
 	"github.com/metacubex/mihomo/component/ca"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/listener/mitm"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/rewrite"
 
 	"github.com/metacubex/http"
@@ -27,6 +28,59 @@ type tunnelFunc func(net.Conn, *C.Metadata)
 func (f tunnelFunc) HandleTCPConn(conn net.Conn, metadata *C.Metadata) { f(conn, metadata) }
 func (tunnelFunc) HandleUDPPacket(C.UDPPacket, *C.Metadata)            {}
 func (tunnelFunc) NatTable() C.NatTable                                { return nil }
+
+func TestHTTP1LogsConnectionAndUpstreamFailure(t *testing.T) {
+	const host = "logging.example"
+	tunnel := tunnelFunc(func(conn net.Conn, _ *C.Metadata) {
+		defer conn.Close()
+		req, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		req.Body.Close()
+		io.WriteString(conn, "private-malformed-response\r\n\r\n")
+	})
+	events := log.Subscribe()
+	defer log.UnSubscribe(events)
+	client, server := net.Pipe()
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(3 * time.Second))
+	go mitm.HandleConn(server, &C.Metadata{Host: host, DstPort: 80}, tunnel, &mitm.Option{})
+	if _, err := io.WriteString(client, "GET /private-path?token=private-query HTTP/1.1\r\nHost: "+host+"\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadGateway {
+		t.Fatalf("upstream failure returned %d", res.StatusCode)
+	}
+
+	expected := map[string]log.LogLevel{
+		"[MITM] serving HTTP/1.x host=" + host + " tls=false": log.INFO,
+		"[MITM] upstream request failed host=" + host:         log.WARNING,
+	}
+	deadline := time.After(time.Second)
+	for len(expected) > 0 {
+		select {
+		case e := <-events:
+			if strings.Contains(e.Payload, "private-") {
+				t.Fatalf("private HTTP data in log: %q", e.Payload)
+			}
+			if level, ok := expected[e.Payload]; ok {
+				if e.LogLevel != level {
+					t.Fatalf("event %q has level %s, want %s", e.Payload, e.LogLevel, level)
+				}
+				delete(expected, e.Payload)
+			}
+		case <-deadline:
+			t.Fatalf("missing log events: %v", expected)
+		}
+	}
+}
 
 func TestHTTP1KeepAliveRoutesEachOrigin(t *testing.T) {
 	tunnel := tunnelFunc(func(conn net.Conn, metadata *C.Metadata) {

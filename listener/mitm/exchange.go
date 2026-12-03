@@ -9,6 +9,7 @@ import (
 
 	"github.com/metacubex/http"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/tls"
 	"golang.org/x/net/http/httpguts"
 )
@@ -70,6 +71,8 @@ func (p *httpProxy) exchange(session *Session) {
 		session.request = request
 		response, err := p.upstream.RoundTrip(request)
 		if err != nil {
+			// Transport errors can include the contents of malformed responses.
+			log.Warnln("[MITM] upstream request failed host=%s", LogHostname(request.URL.Hostname()))
 			session.response = session.NewErrorResponse(err)
 		} else {
 			session.response = response
