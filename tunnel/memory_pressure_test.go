@@ -31,7 +31,7 @@ func TestPressureSaturationPreservesEstablishedUDP(t *testing.T) {
 	natTable.GetOrCreate(existing.addr.String(), func() C.PacketSender { return sender })
 
 	handleUDPConn(C.NewPacketAdapter(existing, metadata))
-	if len(sender.ch) != 1 || existing.dropped {
+	if sender.queue.Len() != 1 || existing.dropped {
 		t.Fatal("existing UDP sender did not receive its packet")
 	}
 	handleUDPConn(C.NewPacketAdapter(newFlow, metadata))

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/deque"
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -16,7 +17,11 @@ import (
 type packetSender struct {
 	ctx    context.Context
 	cancel context.CancelFunc
-	ch     chan C.PacketAdapter
+	// Grow with queued packets up to senderCapacity.
+	queue   deque.Deque[C.PacketAdapter]
+	queueMu sync.Mutex
+	ready   sync.Cond
+	closed  bool
 
 	// destination NAT mapping
 	originToTarget map[string]netip.Addr
@@ -24,19 +29,17 @@ type packetSender struct {
 	mappingMutex   sync.RWMutex
 }
 
-// newPacketSender return a chan based C.PacketSender
-// It ensures that packets can be sent sequentially and without blocking
 func newPacketSender() C.PacketSender {
 	ctx, cancel := context.WithCancel(context.Background())
-	ch := make(chan C.PacketAdapter, senderCapacity)
-	return &packetSender{
+	s := &packetSender{
 		ctx:    ctx,
 		cancel: cancel,
-		ch:     ch,
 
 		originToTarget: make(map[string]netip.Addr),
 		targetToOrigin: make(map[netip.Addr]netip.Addr),
 	}
+	s.ready.L = &s.queueMu
+	return s
 }
 
 func (s *packetSender) AddMapping(originMetadata *C.Metadata, metadata *C.Metadata) {
@@ -103,44 +106,55 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 
 func (s *packetSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
 	for {
-		select {
-		case <-s.ctx.Done():
-			return // sender closed
-		case packet := <-s.ch:
-			if proxy != nil {
-				proxy.UpdateWriteBack(packet)
-			}
-			s.processPacket(pc, packet)
+		s.queueMu.Lock()
+		for s.queue.Len() == 0 && !s.closed {
+			s.ready.Wait()
 		}
-	}
-}
+		if s.closed {
+			s.queueMu.Unlock()
+			return
+		}
+		packet := s.queue.PopFront()
+		s.queueMu.Unlock()
 
-func (s *packetSender) dropAll() {
-	for {
-		select {
-		case data := <-s.ch:
-			data.Drop() // drop all data still in chan
-		default:
-			return // no data, exit goroutine
+		if proxy != nil {
+			proxy.UpdateWriteBack(packet)
 		}
+		s.processPacket(pc, packet)
 	}
 }
 
 func (s *packetSender) Send(packet C.PacketAdapter) {
-	select {
-	case s.ch <- packet:
-		// Close may already have drained the queue just before this send.
-		if s.ctx.Err() != nil {
-			s.dropAll()
-		}
-	default:
+	s.queueMu.Lock()
+	if s.closed || s.queue.Len() == senderCapacity {
+		s.queueMu.Unlock()
 		packet.Drop()
+		return
 	}
+	if s.queue.Len() == s.queue.Cap() {
+		// Reuse the capacity this session has needed across subsequent bursts.
+		s.queue.Grow(1)
+		s.queue.SetBaseCap(s.queue.Cap())
+	}
+	s.queue.PushBack(packet)
+	if s.queue.Len() == 1 {
+		s.ready.Signal()
+	}
+	s.queueMu.Unlock()
 }
 
 func (s *packetSender) Close() {
 	s.cancel()
-	s.dropAll()
+	s.queueMu.Lock()
+	s.closed = true
+	pending := s.queue
+	s.queue = deque.Deque[C.PacketAdapter]{}
+	s.ready.Broadcast()
+	s.queueMu.Unlock()
+
+	for packet := range pending.Iter() {
+		packet.Drop()
+	}
 }
 
 func (s *packetSender) DoSniff(metadata *C.Metadata) error { return nil }

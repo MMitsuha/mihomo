@@ -186,6 +186,10 @@ func (pp *proxySetProvider) Close() error {
 }
 
 func NewProxySetProvider(name string, interval time.Duration, payload []map[string]any, parser resource.Parser[[]C.Proxy], vehicle P.Vehicle, hc *HealthCheck) (*ProxySetProvider, error) {
+	return newProxySetProvider(name, interval, payload, serializedPayloadParser(parser), parser, vehicle, hc)
+}
+
+func newProxySetProvider(name string, interval time.Duration, payload []map[string]any, parsePayload proxyPayloadParser, parser resource.Parser[[]C.Proxy], vehicle P.Vehicle, hc *HealthCheck) (*ProxySetProvider, error) {
 	pd := &proxySetProvider{
 		baseProvider: baseProvider{
 			name:        name,
@@ -193,19 +197,13 @@ func NewProxySetProvider(name string, interval time.Duration, payload []map[stri
 			healthCheck: hc,
 		},
 	}
-
-	if len(payload) > 0 { // using as fallback proxies
-		ps := ProxySchema{Proxies: payload}
-		buf, err := yaml.Marshal(ps)
-		if err != nil {
-			return nil, err
-		}
-		proxies, err := parser(buf)
+	if len(payload) > 0 {
+		proxies, err := parsePayload(payload)
 		if err != nil {
 			return nil, err
 		}
 		pd.proxies = proxies
-		// direct call setProxies on hc to avoid starting a health check process immediately, it should be done by Initial()
+		// Initial starts health checks once the entire configuration is ready.
 		hc.setProxies(proxies)
 	}
 
@@ -263,12 +261,11 @@ func (ip *inlineProvider) Update() error {
 }
 
 func NewInlineProvider(name string, payload []map[string]any, parser resource.Parser[[]C.Proxy], hc *HealthCheck) (*InlineProvider, error) {
-	ps := ProxySchema{Proxies: payload}
-	buf, err := yaml.Marshal(ps)
-	if err != nil {
-		return nil, err
-	}
-	proxies, err := parser(buf)
+	return newInlineProvider(name, payload, serializedPayloadParser(parser), hc)
+}
+
+func newInlineProvider(name string, payload []map[string]any, parsePayload proxyPayloadParser, hc *HealthCheck) (*InlineProvider, error) {
+	proxies, err := parsePayload(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +341,33 @@ func (cp *CompatibleProvider) Close() error {
 	return cp.compatibleProvider.Close()
 }
 
+type proxyPayloadParser func([]map[string]any) ([]C.Proxy, error)
+
+// Adapt callers that supply their own byte parser to the provider constructors.
+func serializedPayloadParser(parser resource.Parser[[]C.Proxy]) proxyPayloadParser {
+	return func(payload []map[string]any) ([]C.Proxy, error) {
+		buf, err := yaml.Marshal(ProxySchema{Proxies: payload})
+		if err != nil {
+			return nil, err
+		}
+		return parser(buf)
+	}
+}
+
+type proxiesParser struct {
+	ageSecretKey  string
+	parseMappings proxyPayloadParser
+}
+
 func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string) (resource.Parser[[]C.Proxy], error) {
+	p, err := newProxiesParser(pdName, tunnel, filter, excludeFilter, excludeType, dialerProxy, override, ageSecretKey)
+	if err != nil {
+		return nil, err
+	}
+	return p.parseBytes, nil
+}
+
+func newProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string) (*proxiesParser, error) {
 	var excludeTypeArray []string
 	if excludeType != "" {
 		excludeTypeArray = strings.Split(excludeType, "|")
@@ -376,32 +399,13 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 		}
 	}
 
-	return func(buf []byte) ([]C.Proxy, error) {
-		schema := &ProxySchema{}
-
-		// decrypt config
-		buf, err := age.DecryptBytes(buf, ageSecretKey)
-		if err != nil {
-			return nil, fmt.Errorf("decrypt config error: %w", err)
-		}
-
-		if err := yaml.Unmarshal(buf, schema); err != nil {
-			proxies, err1 := convert.ConvertsV2Ray(buf)
-			if err1 != nil {
-				return nil, fmt.Errorf("%w, %w", err, err1)
-			}
-			schema.Proxies = proxies
-		}
-
-		if schema.Proxies == nil {
-			return nil, errors.New("file must have a `proxies` field")
-		}
-
+	p := &proxiesParser{ageSecretKey: ageSecretKey}
+	p.parseMappings = func(mappings []map[string]any) ([]C.Proxy, error) {
 		proxies := []C.Proxy{}
 		proxiesSet := map[string]struct{}{}
 		for _, filterReg := range filterRegs {
 		LOOP1:
-			for idx, mapping := range schema.Proxies {
+			for idx, mapping := range mappings {
 				if len(excludeTypeArray) > 0 {
 					mType, ok := mapping["type"]
 					if !ok {
@@ -468,5 +472,68 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 		}
 
 		return proxies, nil
-	}, nil
+	}
+	return p, nil
+}
+
+func (p *proxiesParser) parseBytes(buf []byte) ([]C.Proxy, error) {
+	schema := &ProxySchema{}
+
+	// decrypt config
+	buf, err := age.DecryptBytes(buf, p.ageSecretKey)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt config error: %w", err)
+	}
+
+	if err := yaml.Unmarshal(buf, schema); err != nil {
+		proxies, err1 := convert.ConvertsV2Ray(buf)
+		if err1 != nil {
+			return nil, fmt.Errorf("%w, %w", err, err1)
+		}
+		schema.Proxies = proxies
+	}
+
+	if schema.Proxies == nil {
+		return nil, errors.New("file must have a `proxies` field")
+	}
+
+	return p.parseMappings(schema.Proxies)
+}
+
+// parsePayload owns the shallow node maps copied by structure.Decoder.
+// Detach nested maps and slices before overrides can write into them.
+func (p *proxiesParser) parsePayload(payload []map[string]any) ([]C.Proxy, error) {
+	for _, mapping := range payload {
+		for key, value := range mapping {
+			if key == "<<" || !plainPayloadValue(value) {
+				// Programmatic callers may supply typed Go values, including YAML
+				// marshalers. Preserve their YAML normalization and errors.
+				return serializedPayloadParser(p.parseBytes)(payload)
+			}
+			mapping[key] = cloneOverrideValue(value)
+		}
+	}
+	return p.parseMappings(payload)
+}
+
+func plainPayloadValue(value any) bool {
+	switch value := value.(type) {
+	case nil, string, bool, int:
+		return true
+	case []any:
+		for _, item := range value {
+			if !plainPayloadValue(item) {
+				return false
+			}
+		}
+	case map[string]any:
+		for key, item := range value {
+			if key == "<<" || !plainPayloadValue(item) {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+	return true
 }

@@ -59,8 +59,8 @@ type LruCache[K comparable, V any] struct {
 	maxAge         int64
 	maxSize        int
 	mu             sync.Mutex
-	cache          map[K]*list.Element[*entry[K, V]]
-	lru            *list.List[*entry[K, V]] // Front is least-recent
+	cache          map[K]*list.Element[entry[K, V]]
+	lru            *list.List[entry[K, V]] // Front is least-recent
 	updateAgeOnGet bool
 	staleReturn    bool
 	onEvict        EvictCallback[K, V]
@@ -82,8 +82,8 @@ func (c *LruCache[K, V]) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.lru = list.New[*entry[K, V]]()
-	c.cache = make(map[K]*list.Element[*entry[K, V]])
+	c.lru = list.New[entry[K, V]]()
+	c.cache = make(map[K]*list.Element[entry[K, V]])
 }
 
 // Get returns any representation of a cached response and a bool
@@ -167,20 +167,24 @@ func (c *LruCache[K, V]) SetWithExpire(key K, value V, expires time.Time) {
 }
 
 func (c *LruCache[K, V]) setWithExpire(key K, value V, expires time.Time) {
+	newEntry := entry[K, V]{key: key, value: value, expires: expires.Unix()}
 	if le, ok := c.cache[key]; ok {
 		c.lru.MoveToBack(le)
-		e := le.Value
-		e.value = value
-		e.expires = expires.Unix()
-	} else {
-		e := &entry[K, V]{key: key, value: value, expires: expires.Unix()}
-		c.cache[key] = c.lru.PushBack(e)
-
-		if c.maxSize > 0 {
-			if elLen := c.lru.Len(); elLen > c.maxSize {
-				c.deleteElement(c.lru.Front())
-			}
+		le.Value.value = value
+		le.Value.expires = newEntry.expires
+	} else if c.maxSize > 0 && c.lru.Len() >= c.maxSize {
+		// At capacity the oldest node can hold the new entry.
+		le := c.lru.Front()
+		evicted := le.Value
+		delete(c.cache, evicted.key)
+		le.Value = newEntry
+		c.lru.MoveToBack(le)
+		c.cache[key] = le
+		if c.onEvict != nil {
+			c.onEvict(evicted.key, evicted.value)
 		}
+	} else {
+		c.cache[key] = c.lru.PushBack(newEntry)
 	}
 
 	c.maybeDeleteOldest()
@@ -194,8 +198,8 @@ func (c *LruCache[K, V]) CloneTo(n *LruCache[K, V]) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	n.lru = list.New[*entry[K, V]]()
-	n.cache = make(map[K]*list.Element[*entry[K, V]])
+	n.lru = list.New[entry[K, V]]()
+	n.cache = make(map[K]*list.Element[entry[K, V]], c.lru.Len())
 
 	for e := c.lru.Front(); e != nil; e = e.Next() {
 		elm := e.Value
@@ -217,7 +221,7 @@ func (c *LruCache[K, V]) get(key K) *entry[K, V] {
 	}
 
 	c.lru.MoveToBack(le)
-	el := le.Value
+	el := &le.Value
 	if c.maxAge > 0 && c.updateAgeOnGet {
 		el.expires = time.Now().Unix() + c.maxAge
 	}
@@ -247,7 +251,7 @@ func (c *LruCache[K, V]) maybeDeleteOldest() {
 	}
 }
 
-func (c *LruCache[K, V]) deleteElement(le *list.Element[*entry[K, V]]) {
+func (c *LruCache[K, V]) deleteElement(le *list.Element[entry[K, V]]) {
 	c.lru.Remove(le)
 	e := le.Value
 	delete(c.cache, e.key)

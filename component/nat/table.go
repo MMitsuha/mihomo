@@ -3,6 +3,7 @@ package nat
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/xsync"
 	C "github.com/metacubex/mihomo/constant"
@@ -13,9 +14,14 @@ type Table struct {
 }
 
 type entry struct {
-	PacketSender    C.PacketSender
-	LocalUDPConnMap xsync.Map[string, *net.UDPConn]
-	LocalLockMap    xsync.Map[string, *sync.Cond]
+	PacketSender C.PacketSender
+	local        atomic.Pointer[localMaps]
+}
+
+// Only transparent proxy sessions need an extra socket for each remote address.
+type localMaps struct {
+	conns xsync.Map[string, *net.UDPConn]
+	locks xsync.Map[string, *sync.Cond]
 }
 
 func (t *Table) GetOrCreate(key string, maker func() C.PacketSender) (C.PacketSender, bool) {
@@ -37,61 +43,61 @@ func (t *Table) Delete(key string) {
 }
 
 func (t *Table) GetForLocalConn(lAddr, rAddr string) *net.UDPConn {
-	entry, exist := t.getEntry(lAddr)
-	if !exist {
-		return nil
+	if local := t.getLocalMaps(lAddr, false); local != nil {
+		conn, _ := local.conns.Load(rAddr)
+		return conn
 	}
-	item, exist := entry.LocalUDPConnMap.Load(rAddr)
-	if !exist {
-		return nil
-	}
-	return item
+	return nil
 }
 
 func (t *Table) AddForLocalConn(lAddr, rAddr string, conn *net.UDPConn) bool {
-	entry, exist := t.getEntry(lAddr)
-	if !exist {
+	local := t.getLocalMaps(lAddr, true)
+	if local == nil {
 		return false
 	}
-	entry.LocalUDPConnMap.Store(rAddr, conn)
+	local.conns.Store(rAddr, conn)
 	return true
 }
 
 func (t *Table) RangeForLocalConn(lAddr string, f func(key string, value *net.UDPConn) bool) {
-	entry, exist := t.getEntry(lAddr)
-	if !exist {
-		return
+	if local := t.getLocalMaps(lAddr, false); local != nil {
+		local.conns.Range(f)
 	}
-	entry.LocalUDPConnMap.Range(f)
 }
 
 func (t *Table) GetOrCreateLockForLocalConn(lAddr, key string) (*sync.Cond, bool) {
-	entry, loaded := t.getEntry(lAddr)
-	if !loaded {
+	local := t.getLocalMaps(lAddr, true)
+	if local == nil {
 		return nil, false
 	}
-	item, loaded := entry.LocalLockMap.LoadOrStoreFn(key, makeLock)
-	return item, loaded
+	return local.locks.LoadOrStoreFn(key, makeLock)
 }
 
 func (t *Table) DeleteForLocalConn(lAddr, key string) {
-	entry, loaded := t.getEntry(lAddr)
-	if !loaded {
-		return
+	if local := t.getLocalMaps(lAddr, false); local != nil {
+		local.conns.Delete(key)
 	}
-	entry.LocalUDPConnMap.Delete(key)
 }
 
 func (t *Table) DeleteLockForLocalConn(lAddr, key string) {
-	entry, loaded := t.getEntry(lAddr)
-	if !loaded {
-		return
+	if local := t.getLocalMaps(lAddr, false); local != nil {
+		local.locks.Delete(key)
 	}
-	entry.LocalLockMap.Delete(key)
 }
 
-func (t *Table) getEntry(key string) (*entry, bool) {
-	return t.mapping.Load(key)
+func (t *Table) getLocalMaps(key string, create bool) *localMaps {
+	entry, ok := t.mapping.Load(key)
+	if !ok {
+		return nil
+	}
+	local := entry.local.Load()
+	if local == nil && create {
+		local = new(localMaps)
+		if !entry.local.CompareAndSwap(nil, local) {
+			local = entry.local.Load()
+		}
+	}
+	return local
 }
 
 func makeLock() *sync.Cond {

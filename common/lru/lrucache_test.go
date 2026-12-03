@@ -1,6 +1,7 @@
 package lru
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 
@@ -181,4 +182,50 @@ func TestCloneTo(t *testing.T) {
 
 	n.Set("5", 5)
 	assert.False(t, n.Exist("1"))
+}
+
+func TestCloneToIndependentEntries(t *testing.T) {
+	source := New[string, int]()
+	dest := New[string, int]()
+	expiry := time.Unix(100, 0)
+	source.SetWithExpire("key", 1, expiry)
+	source.CloneTo(dest)
+
+	dest.SetWithExpire("key", 2, expiry.Add(time.Hour))
+	value, expires, ok := source.GetWithExpire("key")
+	assert.True(t, ok)
+	assert.Equal(t, 1, value)
+	assert.Equal(t, expiry, expires)
+}
+
+func BenchmarkDNSMappingFill(b *testing.B) {
+	const size = 4096
+	var ips [size]netip.Addr
+	for i := range ips {
+		ips[i] = netip.AddrFrom4([4]byte{10, 1, byte(i >> 8), byte(i)})
+	}
+	expiry := time.Unix(100, 0)
+	b.ReportAllocs()
+	for b.Loop() {
+		cache := New(WithSize[netip.Addr, string](size))
+		for _, ip := range ips {
+			cache.SetWithExpire(ip, "example.org", expiry)
+		}
+	}
+}
+
+func BenchmarkDNSMappingReplace(b *testing.B) {
+	const size = 4096
+	cache := New(WithSize[netip.Addr, string](size))
+	expiry := time.Unix(100, 0)
+	var i uint32
+	for ; i < size; i++ {
+		cache.SetWithExpire(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), "example.org", expiry)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		ip := netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)})
+		cache.SetWithExpire(ip, "example.org", expiry)
+		i++
+	}
 }

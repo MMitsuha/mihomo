@@ -37,7 +37,7 @@ import (
 
 const (
 	queueCapacity  = 64  // chan capacity tcpQueue and udpQueue
-	senderCapacity = 128 // chan capacity of PacketSender
+	senderCapacity = 128 // maximum queued packets per UDP sender
 )
 
 var (

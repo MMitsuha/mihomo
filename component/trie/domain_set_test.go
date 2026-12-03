@@ -1,6 +1,7 @@
 package trie_test
 
 import (
+	"bytes"
 	"fmt"
 	"runtime"
 	"strconv"
@@ -12,6 +13,43 @@ import (
 	"github.com/metacubex/mihomo/component/trie"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestDomainSetBuildWideLevels(t *testing.T) {
+	// The shared suffix starts the queue with a single path. Later levels
+	// expand to hundreds of branches, some terminating before their siblings.
+	var builder trie.DomainSetBuilder
+	want := make(map[string]bool)
+	for i := range 257 {
+		name := fmt.Sprintf("host-%03d.example", i)
+		if i%3 == 0 {
+			name = "longer.branch." + name
+		}
+		for _, domain := range []string{name, "www." + name} {
+			if err := builder.Insert(domain); err != nil {
+				t.Fatal(err)
+			}
+			want[domain] = true
+		}
+	}
+	var encoded bytes.Buffer
+	if err := builder.Build().WriteBin(&encoded); err != nil {
+		t.Fatal(err)
+	}
+	set, err := trie.ReadDomainSetBin(&encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set.Foreach(func(domain string) bool {
+		if !want[domain] || !set.Has(domain) {
+			t.Fatalf("unexpected terminal %q", domain)
+		}
+		delete(want, domain)
+		return true
+	})
+	if len(want) != 0 {
+		t.Fatalf("lost %d terminals", len(want))
+	}
+}
 
 func testDump(t *testing.T, tree *trie.DomainTrie[struct{}], set *trie.DomainSet) {
 	var dataSrc []string

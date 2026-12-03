@@ -102,38 +102,68 @@ func buildDomainSet(keys []string, onTerminal func(string)) *DomainSet {
 	// duplicate would be indexed past its end and panic.
 	keys = slices.Compact(keys)
 
-	ss := &DomainSet{}
+	// In sorted order the first key supplies its whole path; subsequent keys
+	// add exactly the bytes after their common prefix with the preceding key.
+	edges := 0
+	previous := ""
+	for _, key := range keys {
+		shared := 0
+		for shared < len(previous) && shared < len(key) && previous[shared] == key[shared] {
+			shared++
+		}
+		edges += len(key) - shared
+		previous = key
+	}
+	nodes := edges + 1 // includes the root
+	ss := &DomainSet{
+		leaves:      make([]uint64, (nodes+63)/64),
+		labelBitmap: make([]uint64, (edges+nodes+63)/64),
+		labels:      make([]byte, 0, edges),
+	}
 	lIdx := 0
 
 	nodeID := 0
-	queue := make([]qElt, 1, len(keys))
-	queue[0] = qElt{0, len(keys)}
-	next := make([]qElt, 0, len(keys))
-	for col := 0; len(queue) > 0; col++ {
-		for _, elt := range queue {
+	// Every queued range contains at least one key, and all ranges are
+	// disjoint. One circular queue can therefore hold both breadth-first
+	// levels, even while a parent is being replaced by its children.
+	queue := make([]qElt, len(keys))
+	read, write := len(queue)-1, 0
+	queue[read] = qElt{0, len(keys)}
+	for col, width := 0, 1; width > 0; col++ {
+		nextWidth := 0
+		for range width {
+			elt := queue[read]
+			read++
+			if read == len(queue) {
+				read = 0
+			}
 			if col == len(keys[elt.s]) {
 				if onTerminal != nil {
 					onTerminal(keys[elt.s])
 				}
 				elt.s++
 				// a leaf node
-				setBit(&ss.leaves, nodeID, 1)
+				ss.leaves[nodeID>>6] |= 1 << uint(nodeID&63)
 			}
 
 			for j := elt.s; j < elt.e; {
 				frm := j
 				for ; j < elt.e && keys[j][col] == keys[frm][col]; j++ {
 				}
-				next = append(next, qElt{frm, j})
+				queue[write] = qElt{frm, j}
+				write++
+				if write == len(queue) {
+					write = 0
+				}
+				nextWidth++
 				ss.labels = append(ss.labels, keys[frm][col])
-				setBit(&ss.labelBitmap, lIdx, 0)
 				lIdx++
 			}
-			setBit(&ss.labelBitmap, lIdx, 1)
+			ss.labelBitmap[lIdx>>6] |= 1 << uint(lIdx&63)
 			lIdx++
 			nodeID++
 		}
-		queue, next = next, queue[:0]
+		width = nextWidth
 	}
 
 	ss.init()
@@ -293,13 +323,6 @@ func (ss *DomainSet) Foreach(f func(key string) bool) {
 // MatchDomain implements C.DomainMatcher
 func (ss *DomainSet) MatchDomain(domain string) bool {
 	return ss.Has(domain)
-}
-
-func setBit(bm *[]uint64, i int, v int) {
-	for i>>6 >= len(*bm) {
-		*bm = append(*bm, 0)
-	}
-	(*bm)[i>>6] |= uint64(v) << uint(i&63)
 }
 
 func getBit(bm []uint64, i int) uint64 {
