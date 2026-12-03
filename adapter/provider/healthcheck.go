@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/memorypressure"
 	"github.com/metacubex/mihomo/common/singledo"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
@@ -37,20 +38,29 @@ type HealthCheck struct {
 	lazy           bool
 	expectedStatus utils.IntRanges[uint16]
 	lastTouch      atomic.TypedValue[time.Time]
-	singleDo       *singledo.Single[struct{}]
+	singleDo       *singledo.Single[bool]
 	timeout        time.Duration
+}
+
+func (hc *HealthCheck) startBackgroundCheck() {
+	if !memorypressure.BackgroundPaused() {
+		go hc.check(true)
+	}
 }
 
 func (hc *HealthCheck) process() {
 	ticker := time.NewTicker(hc.interval)
-	go hc.check()
+	hc.startBackgroundCheck()
 	for {
 		select {
 		case <-ticker.C:
+			if memorypressure.BackgroundPaused() {
+				continue
+			}
 			lastTouch := hc.lastTouch.Load()
 			since := time.Since(lastTouch)
 			if !hc.lazy || since < hc.interval {
-				hc.check()
+				hc.check(true)
 			} else {
 				log.Debugln("Skip once health check because we are lazy")
 			}
@@ -120,12 +130,20 @@ func (hc *HealthCheck) touch() {
 	hc.lastTouch.Store(time.Now())
 }
 
-func (hc *HealthCheck) check() {
-	if len(hc.proxies) == 0 {
+func (hc *HealthCheck) check(background bool) {
+	if len(hc.proxies) == 0 || (background && memorypressure.BackgroundPaused()) {
 		return
 	}
 
-	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
+	run := func() (bool, error) {
+		var interrupted atomic.Bool
+		skip := func() bool {
+			if background && memorypressure.BackgroundPaused() {
+				interrupted.Store(true)
+				return true
+			}
+			return false
+		}
 		id := utils.NewUUIDV4().String()
 		log.Debugln("Start New Health Checking {%s}", id)
 		b := new(errgroup.Group)
@@ -133,21 +151,33 @@ func (hc *HealthCheck) check() {
 
 		// execute default health check
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, hc.url, id, option)
+		hc.execute(b, hc.url, id, option, skip)
 
 		// execute extra health check
 		if len(hc.extra) != 0 {
 			for url, option := range hc.extra {
-				hc.execute(b, url, id, option)
+				hc.execute(b, url, id, option, skip)
 			}
 		}
 		_ = b.Wait()
 		log.Debugln("Finish A Health Checking {%s}", id)
-		return struct{}{}, nil
-	})
+		if interrupted.Load() {
+			// Do not cache an incomplete round. A manual caller waiting for
+			// this round retries through the same single-flight gate.
+			hc.singleDo.Reset()
+			return false, nil
+		}
+		return true, nil
+	}
+	for {
+		complete, _, _ := hc.singleDo.Do(run)
+		if complete || background {
+			return
+		}
+	}
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
+func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption, skip func() bool) {
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -169,6 +199,9 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 	}
 
 	for _, proxy := range hc.proxies {
+		if skip() {
+			return
+		}
 		// skip proxies that do not require health check
 		if filterReg != nil {
 			if match, _ := filterReg.MatchString(proxy.Name()); !match {
@@ -178,6 +211,10 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 
 		p := proxy
 		b.Go(func() error {
+			// Go may have blocked waiting for a slot in the group.
+			if skip() {
+				return nil
+			}
 			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
 			defer cancel()
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
@@ -212,6 +249,6 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, 
 		interval:       time.Duration(interval) * time.Second,
 		lazy:           lazy,
 		expectedStatus: expectedStatus,
-		singleDo:       singledo.NewSingle[struct{}](time.Second),
+		singleDo:       singledo.NewSingle[bool](time.Second),
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/memorypressure"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/loopback"
@@ -447,13 +448,23 @@ func handleUDPConn(packet C.PacketAdapter) {
 	}
 
 	key := packet.Key()
+	var slot memorypressure.Reservation
 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
+		var ok bool
+		slot, ok = memorypressure.ReserveSession()
+		if !ok {
+			return nil
+		}
 		sender := newPacketSender()
 		if sniffingEnable && snifferDispatcher.Enable() {
 			return snifferDispatcher.UDPSniff(packet, sender)
 		}
 		return sender
 	})
+	if sender == nil {
+		packet.Drop()
+		return
+	}
 	if !loaded {
 		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
 			originMetadata := metadata  // save origin metadata
@@ -495,15 +506,17 @@ func handleUDPConn(packet C.PacketAdapter) {
 			return pc, writeBackProxy, nil
 		}
 
-		go func() {
-			pc, proxy, err := dial()
-			if err != nil {
-				sender.Close()
-				natTable.Delete(key)
-				return
+		go func(slot memorypressure.Reservation) {
+			if slot.Wait() {
+				pc, proxy, err := dial()
+				if err == nil {
+					sender.Process(pc, proxy)
+					return
+				}
 			}
-			sender.Process(pc, proxy)
-		}()
+			sender.Close()
+			natTable.Delete(key)
+		}(slot)
 	}
 	sender.Send(packet) // nonblocking
 }
@@ -517,6 +530,12 @@ func handleTCPConn(connCtx C.ConnContext) {
 	defer func(conn net.Conn) {
 		_ = conn.Close()
 	}(connCtx.Conn())
+
+	// Pacing is best effort for TCP. When all wait slots are taken, let
+	// this accepted stream continue rather than retain or reset it.
+	if slot, queued := memorypressure.ReserveSession(); queued && !slot.Wait() {
+		return
+	}
 
 	metadata := connCtx.Metadata()
 	if !metadata.Valid() {

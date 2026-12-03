@@ -19,11 +19,16 @@ type entry struct {
 }
 
 func (t *Table) GetOrCreate(key string, maker func() C.PacketSender) (C.PacketSender, bool) {
-	item, loaded := t.mapping.LoadOrStoreFn(key, func() *entry {
-		return &entry{
-			PacketSender: maker(),
+	item, loaded := t.mapping.LoadOrCompute(key, func() (*entry, bool) {
+		sender := maker()
+		if sender == nil {
+			return nil, true // admission declined; leave the key free for a retry
 		}
+		return &entry{PacketSender: sender}, false
 	})
+	if item == nil {
+		return nil, false
+	}
 	return item.PacketSender, loaded
 }
 

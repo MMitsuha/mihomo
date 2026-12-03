@@ -1,8 +1,11 @@
 package route
 
 import (
+	"errors"
+	"io"
 	"net/netip"
 	"path/filepath"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/component/dialer"
@@ -402,55 +405,79 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 	render.NoContent(w, r)
 }
 
-func updateConfigs(w http.ResponseWriter, r *http.Request) {
-	req := struct {
+var configReloadHandler func(io.Reader, int64, bool) (int, error)
+
+// SetConfigReloadHandler lets an embedded runtime check its available memory
+// before reading a PUT /configs request. Configure it before starting the
+// controller. A nil handler selects the normal executor reload.
+func SetConfigReloadHandler(handler func(body io.Reader, contentLength int64, force bool) (status int, err error)) {
+	configReloadHandler = handler
+}
+
+// DecodeConfigReload resolves a controller request to its inline payload or
+// allowed config file, including the configured default when both are empty.
+func DecodeConfigReload(body io.Reader) (path, payload string, err error) {
+	var req struct {
 		Path    string `json:"path"`
 		Payload string `json:"payload"`
-	}{}
-	if err := render.DecodeJSON(r.Body, &req); err != nil {
-		render.Status(r, http.StatusBadRequest)
-		render.JSON(w, r, ErrBadRequest)
+	}
+	if err := render.DecodeJSON(body, &req); err != nil {
+		return "", "", ErrBadRequest
+	}
+	if req.Payload != "" {
+		return "", req.Payload, nil
+	}
+	if req.Path == "" {
+		return C.Path.Config(), "", nil
+	}
+	if !filepath.IsAbs(req.Path) {
+		return "", "", errors.New("path is not a absolute path")
+	}
+	if !C.Path.IsSafePath(req.Path) {
+		return "", "", C.Path.ErrNotSafePath(req.Path)
+	}
+	return req.Path, "", nil
+}
+
+func updateConfigs(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("force") == "true"
+	status := http.StatusBadRequest
+	var err error
+	if configReloadHandler != nil {
+		// The embedded runtime serializes reloads with tunnel shutdown. Bound
+		// how long a slow upload can hold that runtime lock.
+		controller := http.NewResponseController(w)
+		if controller.SetReadDeadline(time.Now().Add(10*time.Second)) == nil {
+			defer controller.SetReadDeadline(time.Time{}) //nolint:errcheck
+		}
+		status, err = configReloadHandler(r.Body, r.ContentLength, force)
+	} else {
+		err = reloadConfigFromRequest(r.Body, force)
+	}
+	if err != nil {
+		render.Status(r, status)
+		render.JSON(w, r, newError(err.Error()))
 		return
 	}
-
-	force := r.URL.Query().Get("force") == "true"
-	var cfg *config.Config
-	var err error
-
-	if req.Payload != "" {
-		cfg, err = executor.ParseWithBytes([]byte(req.Payload))
-		if err != nil {
-			render.Status(r, http.StatusBadRequest)
-			render.JSON(w, r, newError(err.Error()))
-			return
-		}
-	} else {
-		if req.Path == "" { // default path unneeded any safe check
-			req.Path = C.Path.Config()
-		} else {
-			if !filepath.IsAbs(req.Path) {
-				render.Status(r, http.StatusBadRequest)
-				render.JSON(w, r, newError("path is not a absolute path"))
-				return
-			}
-
-			if !C.Path.IsSafePath(req.Path) {
-				render.Status(r, http.StatusBadRequest)
-				render.JSON(w, r, newError(C.Path.ErrNotSafePath(req.Path).Error()))
-				return
-			}
-		}
-
-		cfg, err = executor.ParseWithPath(req.Path)
-		if err != nil {
-			render.Status(r, http.StatusBadRequest)
-			render.JSON(w, r, newError(err.Error()))
-			return
-		}
-	}
-
-	executor.ApplyConfig(cfg, force)
 	render.NoContent(w, r)
+}
+
+func reloadConfigFromRequest(body io.Reader, force bool) error {
+	path, payload, err := DecodeConfigReload(body)
+	if err != nil {
+		return err
+	}
+	var cfg *config.Config
+	if payload != "" {
+		cfg, err = executor.ParseWithBytes([]byte(payload))
+	} else {
+		cfg, err = executor.ParseWithPath(path)
+	}
+	if err != nil {
+		return err
+	}
+	executor.ApplyConfig(cfg, force)
+	return nil
 }
 
 func updateGeoDatabases(w http.ResponseWriter, r *http.Request) {

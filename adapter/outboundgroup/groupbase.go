@@ -10,6 +10,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/memorypressure"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -267,7 +268,7 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		return
 	}
 
-	if errors.Is(err, C.ErrNotSupport) {
+	if errors.Is(err, C.ErrNotSupport) || memorypressure.BackgroundPaused() {
 		return
 	}
 
@@ -311,7 +312,11 @@ func (gb *GroupBase) healthCheck() {
 		proxyProvider := proxyProvider
 		go func() {
 			defer wg.Done()
-			proxyProvider.HealthCheck()
+			if p, ok := proxyProvider.(interface{ BackgroundHealthCheck() }); ok {
+				p.BackgroundHealthCheck()
+			} else if !memorypressure.BackgroundPaused() {
+				proxyProvider.HealthCheck()
+			}
 		}()
 	}
 

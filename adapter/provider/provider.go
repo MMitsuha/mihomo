@@ -69,7 +69,11 @@ func (bp *baseProvider) Initial() error {
 }
 
 func (bp *baseProvider) HealthCheck() {
-	bp.healthCheck.check()
+	bp.healthCheck.check(false)
+}
+
+func (bp *baseProvider) BackgroundHealthCheck() {
+	bp.healthCheck.check(true)
 }
 
 func (bp *baseProvider) Type() P.ProviderType {
@@ -107,7 +111,7 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	bp.version += 1
 	bp.healthCheck.setProxies(proxies)
 	if bp.healthCheck.auto() {
-		go bp.healthCheck.check()
+		bp.healthCheck.startBackgroundCheck()
 	}
 }
 
