@@ -34,8 +34,10 @@ func TestParseMitmKeepsRuleOrderWithinEachPhase(t *testing.T) {
 mitm:
   rules:
     - {url: ' A ', action: request-header}
+    - {url: '[', action: reject, enabled: false}
     - {url: B, action: response-body}
-    - {url: C, action: reject, old: '['}
+    - {url: C, action: reject, old: '[', enabled: true, author: Example, description: Sample}
+    - {url: E, action: response-header, enabled: false}
     - {url: D, action: response-header}
     - {url: '', action: '307', new: ''}
 `))

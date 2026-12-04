@@ -18,6 +18,9 @@ func CompileRulePattern(pattern string) (*regexp.Regexp, error) {
 func ParseRewriteRules(lines []RawMitmRule) (*RewriteRules, error) {
 	rules := &RewriteRules{}
 	for idx, line := range lines {
+		if line.Enabled != nil && !*line.Enabled {
+			continue
+		}
 		rule, err := ParseRewrite(line)
 		if err != nil {
 			return nil, fmt.Errorf("mitm.rules[%d].%w", idx, err)

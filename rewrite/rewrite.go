@@ -14,11 +14,14 @@ import (
 var groupReference = stdregexp.MustCompile(`\$[1-9][0-9]*`)
 
 type RawMitmRule struct {
-	Script string        `yaml:"script,omitempty" json:"script,omitempty"`
-	Url    string        `yaml:"url" json:"url"`
-	Action C.RewriteType `yaml:"action" json:"action"`
-	Old    *string       `yaml:"old" json:"old"`
-	New    string        `yaml:"new" json:"new"`
+	Author      string        `yaml:"author,omitempty" json:"author,omitempty"`
+	Enabled     *bool         `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Description string        `yaml:"description,omitempty" json:"description,omitempty"`
+	Script      string        `yaml:"script,omitempty" json:"script,omitempty"`
+	Url         string        `yaml:"url" json:"url"`
+	Action      C.RewriteType `yaml:"action" json:"action"`
+	Old         *string       `yaml:"old" json:"old"`
+	New         string        `yaml:"new" json:"new"`
 }
 
 type scriptRule struct {
