@@ -98,7 +98,7 @@ func TestRewriteResponseBodyPreservesWireRepresentation(t *testing.T) {
 			res := &http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.wire)), ContentLength: int64(len(tc.wire))}
 			res.Header.Set("Content-Type", "text/plain")
 			res.Header.Set("Content-Encoding", tc.coding)
-			if _, err := rewriteResponseBody(res, rule); err != nil {
+			if _, err := rewriteResponseBody(res, rule, nil); err != nil {
 				t.Fatal(err)
 			}
 			defer res.Body.Close()
@@ -137,9 +137,9 @@ func TestRewriteBodyReadFailureCleanup(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			changed, err := rewriteRequestBody(req, rule)
-			if changed || !errors.Is(err, tc.want) {
-				t.Fatalf("changed %t, error %v", changed, err)
+			outcome, err := rewriteRequestBody(req, rule, nil)
+			if outcome == outcomeApplied || !errors.Is(err, tc.want) {
+				t.Fatalf("outcome %s, error %v", outcome, err)
 			}
 			_ = req.Body.Close()
 			if source.closes != 1 {
@@ -169,9 +169,9 @@ func TestRewriteResponseAtDecodedLimit(t *testing.T) {
 	} {
 		t.Run(tc.coding, func(t *testing.T) {
 			res := &http.Response{Body: io.NopCloser(strings.NewReader(tc.wire)), ContentLength: -1, Header: http.Header{"Content-Type": {"text/plain"}, "Content-Encoding": {tc.coding}}}
-			changed, err := rewriteResponseBody(res, rule)
-			if !changed || err != nil {
-				t.Fatalf("changed %t, error %v", changed, err)
+			outcome, err := rewriteResponseBody(res, rule, nil)
+			if outcome != outcomeApplied || err != nil {
+				t.Fatalf("outcome %s, error %v", outcome, err)
 			}
 			defer res.Body.Close()
 			body, err := io.ReadAll(res.Body)
@@ -202,9 +202,9 @@ func TestUnchangedGzipPreservesFraming(t *testing.T) {
 		TransferEncoding: []string{"chunked"}, Trailer: http.Header{"X-Checksum": {"example"}},
 	}
 	header, trailer := res.Header.Clone(), res.Trailer.Clone()
-	changed, err := rewriteResponseBody(res, rule)
-	if err != nil || changed {
-		t.Fatalf("changed %t, error %v", changed, err)
+	outcome, err := rewriteResponseBody(res, rule, nil)
+	if err != nil || outcome == outcomeApplied {
+		t.Fatalf("outcome %s, error %v", outcome, err)
 	}
 	defer res.Body.Close()
 	got, err := io.ReadAll(res.Body)
@@ -241,9 +241,9 @@ func TestResponseBodyLimitPreservesWholeStream(t *testing.T) {
 			res := &http.Response{Body: source, ContentLength: tc.length, Header: http.Header{}}
 			res.Header.Set("Content-Type", "text/plain")
 			res.Header.Set("Content-Encoding", tc.coding)
-			changed, err := rewriteResponseBody(res, rule)
-			if changed || err != nil {
-				t.Fatalf("changed %t, error %v", changed, err)
+			outcome, err := rewriteResponseBody(res, rule, nil)
+			if outcome == outcomeApplied || err != nil {
+				t.Fatalf("outcome %s, error %v", outcome, err)
 			}
 			data, err := io.ReadAll(res.Body)
 			_ = res.Body.Close()
@@ -356,7 +356,7 @@ func TestRewriteHeaderKeepsUnmatchedHeaders(t *testing.T) {
 	header.Set("User-Agent", "original")
 	header.Set("Accept", "application/json")
 
-	if !rewriteHeader(header, rule) {
+	if rewriteHeader(header, rule) != outcomeApplied {
 		t.Fatal("expected header rewrite to apply")
 	}
 	if got := header.Get("User-Agent"); got != "mihomo-mitm" {
@@ -374,7 +374,7 @@ func TestRewriteDeletingHeaderKeepsFollowingFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	header := http.Header{"X-Before": {"one"}, "X-Drop": {"two"}, "X-Keep": {"three", "four"}}
-	if !rewriteHeader(header, rule) || header.Get("X-Drop") != "" || header.Get("X-Before") != "one" ||
+	if rewriteHeader(header, rule) != outcomeApplied || header.Get("X-Drop") != "" || header.Get("X-Before") != "one" ||
 		strings.Join(header.Values("X-Keep"), ",") != "three,four" {
 		t.Fatalf("unexpected fields after deletion: %v", header)
 	}

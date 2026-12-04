@@ -75,3 +75,95 @@ func TestScriptSyntaxAndInputBound(t *testing.T) {
 		}
 	}
 }
+
+func TestScriptBundledSourceSize(t *testing.T) {
+	const function = "function rewrite(m){ return m }"
+	source := function + strings.Repeat(" ", (256<<10)-len(function))
+	if err := ValidateScript(source); err != nil {
+		t.Fatalf("expected bundled script to compile: %v", err)
+	}
+	if err := ValidateScript(source + " "); err == nil {
+		t.Fatal("accepted script over the source limit")
+	}
+}
+
+func TestScriptBinarySubarrayAndRequestContext(t *testing.T) {
+	p, err := compileScript(`function rewrite(m) {
+		if ('body' in m || !(m.bodyBytes instanceof Uint8Array)) throw 0
+		if (m.request.method !== 'POST' || m.request.url !== m.url ||
+		    m.request.headers['User-Agent'][0] !== 'client') throw 0
+		m.request.headers['User-Agent'][0] = 'ignored'
+		m.bodyBytes[1] = 255
+		m.bodyBytes = m.bodyBytes.subarray(1, 3)
+		return m
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := scriptMessage{URL: "https://example.com/", Status: 200, BodyBytes: []byte{4, 5, 0, 6},
+		Request: &scriptRequest{URL: "https://example.com/", Method: "POST", Headers: map[string][]string{"User-Agent": {"client"}}}}
+	got, err := p.run(input)
+	if err != nil || !reflect.DeepEqual(got.BodyBytes, []byte{255, 0}) {
+		t.Fatalf("got bytes %v, error %v", got.BodyBytes, err)
+	}
+	if input.BodyBytes[1] != 5 || got.Request != input.Request || input.Request.Headers["User-Agent"][0] != "client" {
+		t.Fatal("input bytes or request context modified")
+	}
+}
+
+func TestScriptBinaryBoundsAndKinds(t *testing.T) {
+	for _, tc := range []struct {
+		name, edit string
+		size       int
+		valid      bool
+	}{
+		{"empty bytes", "", 0, true},
+		{"one MiB", "", 1 << 20, true},
+		{"oversize input", "", 1<<20 + 1, false},
+		{"oversize output", "m.bodyBytes = new Uint8Array((1<<20)+1)", 1, false},
+		{"wrong view", "m.bodyBytes = new Int8Array(1)", 1, false},
+		{"missing bytes", "delete m.bodyBytes", 1, false},
+		{"ambiguous body", "m.body = ''", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := compileScript("function rewrite(m){" + tc.edit + "; return m}")
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := make([]byte, tc.size)
+			got, err := p.run(scriptMessage{Status: 200, BodyBytes: data})
+			if tc.valid && (err != nil || !reflect.DeepEqual(got.BodyBytes, data)) {
+				t.Fatalf("got %d bytes, error %v", len(got.BodyBytes), err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("invalid binary message accepted")
+			}
+		})
+	}
+}
+
+func TestScriptStorageAvailableAtInitialization(t *testing.T) {
+	p, err := compileScript(`const read = storage.getItem; function rewrite(m) {
+		m.body = typeof read; return m
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.run(scriptMessage{Status: 200})
+	if err != nil || got.Body != "function" {
+		t.Fatalf("storage function unavailable: got %q, error %v", got.Body, err)
+	}
+}
+
+func TestTextScriptCustomSerialization(t *testing.T) {
+	p, err := compileScript(`function rewrite(m) {
+		return {toJSON() { m.body = "updated"; return m }}
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.run(scriptMessage{URL: "https://example.com/", Status: 200, Body: "original"})
+	if err != nil || got.Body != "updated" {
+		t.Fatalf("got %q, error %v", got.Body, err)
+	}
+}

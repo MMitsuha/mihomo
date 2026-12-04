@@ -90,12 +90,16 @@ mitm:
   # request-header, request-body, response-header, response-body
   # url 使用正则匹配完整 URL；302/307 的 new 支持 $1、$2 等 URL 捕获组替换
   # header/body 重写的 old 使用正则，new 支持 $1、$2 等捕获组替换；old 不填时默认匹配全部内容
-  # body 重写仅处理已知 Content-Length 且 Content-Type 为文本类内容的请求/响应
+  # request-js 和 response-js 在对应阶段调用内联的 rewrite(message)，文本正文在 message.body 中
+  # response-js-binary 处理 protobuf 和 application/octet-stream，通过 Uint8Array 类型的 bodyBytes 读写响应正文
+  # 响应脚本可读取 message.request.headers，脚本可使用 storage.getItem/setItem/removeItem 持久保存字符串
+  # 每个脚本最多 256 KiB。传输、解码和返回的正文各限 1 MiB
+  # 文本请求改写需要已知长度且未压缩。响应可省略长度，也支持 gzip
   rules:
-    - url: '^https?://ads\.example\.com/.*'
-      action: reject
     - url: '^https?://ads\.example\.com/pixel'
       action: reject-img
+    - url: '^https?://ads\.example\.com/.*'
+      action: reject
     - url: '^https?://api\.example\.com/v1/(.*)'
       action: '302'
       new: 'https://api.example.com/v2/$1'
@@ -107,6 +111,17 @@ mitm:
       action: response-body
       old: '"score":\d+'
       new: '"score":999'
+    - url: '^https://api\.example\.com/flag$'
+      action: response-js-binary
+      script: |
+        function rewrite(response) {
+          const bytes = response.bodyBytes
+          // 示例消息的字段 1 为布尔值，将 true (08 01) 改为 false (08 00)
+          if (response.status === 200 && bytes.length === 2 && bytes[0] === 8 && bytes[1] === 1) {
+            bytes[1] = 0
+          }
+          return response
+        }
 
 external-controller: 0.0.0.0:9093 # RESTful API 监听地址
 external-controller-tls: 0.0.0.0:9443 # RESTful API HTTPS 监听地址，需要配置 tls 部分配置文件

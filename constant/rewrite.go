@@ -9,19 +9,20 @@ import (
 )
 
 var RewriteTypeMapping = map[string]RewriteType{
-	MitmReject.String():         MitmReject,
-	MitmReject200.String():      MitmReject200,
-	MitmRejectImg.String():      MitmRejectImg,
-	MitmRejectDict.String():     MitmRejectDict,
-	MitmRejectArray.String():    MitmRejectArray,
-	Mitm302.String():            Mitm302,
-	Mitm307.String():            Mitm307,
-	MitmRequestHeader.String():  MitmRequestHeader,
-	MitmRequestBody.String():    MitmRequestBody,
-	MitmResponseHeader.String(): MitmResponseHeader,
-	MitmResponseBody.String():   MitmResponseBody,
-	MitmRequestJS.String():      MitmRequestJS,
-	MitmResponseJS.String():     MitmResponseJS,
+	MitmReject.String():           MitmReject,
+	MitmReject200.String():        MitmReject200,
+	MitmRejectImg.String():        MitmRejectImg,
+	MitmRejectDict.String():       MitmRejectDict,
+	MitmRejectArray.String():      MitmRejectArray,
+	Mitm302.String():              Mitm302,
+	Mitm307.String():              Mitm307,
+	MitmRequestHeader.String():    MitmRequestHeader,
+	MitmRequestBody.String():      MitmRequestBody,
+	MitmResponseHeader.String():   MitmResponseHeader,
+	MitmResponseBody.String():     MitmResponseBody,
+	MitmRequestJS.String():        MitmRequestJS,
+	MitmResponseJS.String():       MitmResponseJS,
+	MitmResponseJSBinary.String(): MitmResponseJSBinary,
 }
 
 const (
@@ -42,6 +43,7 @@ const (
 
 	MitmRequestJS
 	MitmResponseJS
+	MitmResponseJSBinary
 )
 
 type RewriteType int
@@ -108,6 +110,8 @@ func (rt RewriteType) String() string {
 		return "request-js"
 	case MitmResponseJS:
 		return "response-js"
+	case MitmResponseJSBinary:
+		return "response-js-binary"
 	default:
 		return "Unknown"
 	}

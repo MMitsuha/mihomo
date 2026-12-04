@@ -39,10 +39,10 @@ func TestScriptExecutionLog(t *testing.T) {
 			defer log.UnSubscribe(sub)
 			var err error
 			if tc.action == "request-js" {
-				_, err = rewriteScriptRequest(req, program)
+				_, err = rewriteScriptRequest(req, program, nil)
 			} else {
 				res := &http.Response{StatusCode: 200, Header: req.Header.Clone(), Body: http.NoBody}
-				_, err = rewriteScriptResponse(req, res, program)
+				_, err = rewriteScriptResponse(req, res, program, nil)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -83,9 +83,9 @@ func TestScriptRequestRewrite(t *testing.T) {
 	req := testScriptRequest(t, "before")
 	req.Header["X-Multi"] = []string{"one", "two"}
 	script := httpScript(t, `m.method = "PUT"; m.url += "?preview=1"; m.body += " 猫"; m.headers["X-Multi"].push("three"); return m`)
-	changed, err := rewriteScriptRequest(req, script)
-	if err != nil || !changed {
-		t.Fatalf("rewrite: %v %v", changed, err)
+	outcome, err := rewriteScriptRequest(req, script, nil)
+	if err != nil || outcome != outcomeApplied {
+		t.Fatalf("rewrite: %v %v", outcome, err)
 	}
 	got, err := io.ReadAll(req.Body)
 	if err != nil || string(got) != "before 猫" || int64(len(got)) != req.ContentLength ||
@@ -118,10 +118,10 @@ func TestInvalidScriptRequestIsAtomic(t *testing.T) {
 	} {
 		req := testScriptRequest(t, "original")
 		script := httpScript(t, `m.body = "changed"; m.headers["X-Changed"] = ["1"]; `+statement+"; return m")
-		changed, err := rewriteScriptRequest(req, script)
+		outcome, err := rewriteScriptRequest(req, script, nil)
 		b, readErr := io.ReadAll(req.Body)
-		if changed || err != nil || readErr != nil || string(b) != "original" || req.Header.Get("X-Changed") != "" || req.Method != "POST" {
-			t.Fatalf("%s: changed %t, body %q, error %v/%v", statement, changed, b, err, readErr)
+		if outcome == outcomeApplied || err != nil || readErr != nil || string(b) != "original" || req.Header.Get("X-Changed") != "" || req.Method != "POST" {
+			t.Fatalf("%s: outcome %s, body %q, error %v/%v", statement, outcome, b, err, readErr)
 		}
 	}
 }
@@ -146,7 +146,7 @@ func TestScriptResponseWireBody(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := testScriptRequest(t, "")
 			res := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(wire.String())), ContentLength: -1, TransferEncoding: []string{"chunked"}, Header: http.Header{"Content-Encoding": {"gzip"}, "Content-Type": {"text/plain"}, "Set-Cookie": {"a=1"}}}
-			_, err := rewriteScriptResponse(req, res, httpScript(t, tc.script))
+			_, err := rewriteScriptResponse(req, res, httpScript(t, tc.script), nil)
 			b, readErr := io.ReadAll(res.Body)
 			enc := res.Header.Get("Content-Encoding")
 			if err != nil || readErr != nil || string(b) != tc.want || (enc == "gzip") != tc.gzip || res.StatusCode != tc.status {
@@ -175,11 +175,11 @@ func TestScriptResponseBodyEligibility(t *testing.T) {
 		req := testScriptRequest(t, "")
 		source := &countedBody{Reader: strings.NewReader(tc.body)}
 		res := &http.Response{StatusCode: 200, Body: source, ContentLength: -1, Header: http.Header{"Content-Type": {tc.contentType}}}
-		changed, err := rewriteScriptResponse(req, res, httpScript(t, `m.body = "smaller"; m.status = 201; return m`))
+		outcome, err := rewriteScriptResponse(req, res, httpScript(t, `m.body = "smaller"; m.status = 201; return m`), nil)
 		b, readErr := io.ReadAll(res.Body)
 		_ = res.Body.Close()
-		if err != nil || readErr != nil || changed || string(b) != tc.body || source.closes != 1 {
-			t.Fatalf("type %s size %d: changed %t forwarded %d, closes %d error %v/%v", tc.contentType, len(tc.body), changed, len(b), source.closes, err, readErr)
+		if err != nil || readErr != nil || outcome == outcomeApplied || string(b) != tc.body || source.closes != 1 {
+			t.Fatalf("type %s size %d: outcome %s forwarded %d, closes %d error %v/%v", tc.contentType, len(tc.body), outcome, len(b), source.closes, err, readErr)
 		}
 	}
 }
@@ -199,7 +199,7 @@ func TestScriptResponseWithoutBody(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req.Method = tc.method
 			res := &http.Response{StatusCode: tc.old, Body: http.NoBody, ContentLength: 42, Header: http.Header{"Content-Length": {"42"}}}
-			_, err := rewriteScriptResponse(req, res, httpScript(t, tc.script))
+			_, err := rewriteScriptResponse(req, res, httpScript(t, tc.script), nil)
 			if err != nil || res.StatusCode != tc.status || res.ContentLength != tc.length {
 				t.Fatalf("status %d length %d error %v", res.StatusCode, res.ContentLength, err)
 			}
@@ -233,22 +233,22 @@ func TestScriptSlotPreservesQueuedStreams(t *testing.T) {
 	defer release()
 
 	original := req.Body
-	changed, err := rewriteScriptRequest(req, program)
-	if err != nil || changed || req.Body != original {
+	outcome, err := rewriteScriptRequest(req, program, nil)
+	if err != nil || outcome == outcomeApplied || req.Body != original {
 		t.Fatal("queued request consumed its body")
 	}
 	ctx, cancel := context.WithCancel(req.Context())
 	cancel()
 	res := &http.Response{StatusCode: 200, Header: req.Header.Clone(), Body: original, ContentLength: req.ContentLength}
-	changed, err = rewriteScriptResponse(req.WithContext(ctx), res, program)
-	if err != nil || changed || res.Body != original {
+	outcome, err = rewriteScriptResponse(req.WithContext(ctx), res, program, nil)
+	if err != nil || outcome == outcomeApplied || res.Body != original {
 		t.Fatal("canceled response consumed its body")
 	}
 
 	release()
-	changed, err = rewriteScriptRequest(req, program)
-	if err != nil || !changed {
-		t.Fatalf("slot was not reusable: changed %t, error %v", changed, err)
+	outcome, err = rewriteScriptRequest(req, program, nil)
+	if err != nil || outcome != outcomeApplied {
+		t.Fatalf("slot was not reusable: outcome %s, error %v", outcome, err)
 	}
 }
 

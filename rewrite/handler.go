@@ -19,6 +19,13 @@ import (
 
 var _ mitm.Handler = (*Handler)(nil)
 
+const (
+	outcomeApplied   = "applied"
+	outcomeUnchanged = "unchanged"
+	outcomeSkipped   = "skipped"
+	outcomeFailed    = "failed"
+)
+
 type Handler struct {
 	rules C.RewriteRule
 }
@@ -41,12 +48,19 @@ func (h *Handler) HandleRequest(session *mitm.Session) (*http.Request, *http.Res
 		return nil, nil
 	}
 
+	capture := newCapture("request", rule, request, nil)
+	var response *http.Response
+	outcome := outcomeApplied
+	defer func() { capture.finish(request, response, outcome) }()
+
 	if script, ok := rule.(*scriptRule); ok {
-		changed, err := rewriteScriptRequest(request, script.program)
+		var err error
+		outcome, err = rewriteScriptRequest(request, script.program, capture)
 		if err != nil {
-			return nil, session.NewResponse(http.StatusBadRequest, nil)
+			response = session.NewResponse(http.StatusBadRequest, nil)
+			return nil, response
 		}
-		if changed {
+		if outcome == outcomeApplied {
 			return request, nil
 		}
 		return nil, nil
@@ -54,7 +68,6 @@ func (h *Handler) HandleRequest(session *mitm.Session) (*http.Request, *http.Res
 
 	log.Infoln("[MITM] request matched %s host=%s", rule.RuleType(), logHost(request.URL))
 
-	var response *http.Response
 	switch rule.RuleType() {
 	case C.MitmReject:
 		response = session.NewResponse(http.StatusNotFound, nil)
@@ -66,16 +79,19 @@ func (h *Handler) HandleRequest(session *mitm.Session) (*http.Request, *http.Res
 		response = session.NewResponse(http.StatusOK, OnePixelPNG.Body())
 		response.Header.Set("Content-Type", "image/png")
 		response.ContentLength = OnePixelPNG.ContentLength()
+		capture.body(nil, OnePixelPNG.data)
 		response.Header.Set("Content-Length", strconv.FormatInt(response.ContentLength, 10))
 	case C.MitmRejectDict:
 		response = session.NewResponse(http.StatusOK, EmptyDict.Body())
 		response.Header.Set("Content-Type", "application/json; charset=utf-8")
 		response.ContentLength = EmptyDict.ContentLength()
+		capture.body(nil, EmptyDict.data)
 		response.Header.Set("Content-Length", strconv.FormatInt(response.ContentLength, 10))
 	case C.MitmRejectArray:
 		response = session.NewResponse(http.StatusOK, EmptyArray.Body())
 		response.Header.Set("Content-Type", "application/json; charset=utf-8")
 		response.ContentLength = EmptyArray.ContentLength()
+		capture.body(nil, EmptyArray.data)
 		response.Header.Set("Content-Length", strconv.FormatInt(response.ContentLength, 10))
 	case C.Mitm302:
 		response = session.NewResponse(http.StatusFound, nil)
@@ -84,21 +100,24 @@ func (h *Handler) HandleRequest(session *mitm.Session) (*http.Request, *http.Res
 		response = session.NewResponse(http.StatusTemporaryRedirect, nil)
 		response.Header.Set("Location", rule.ReplaceURLPayload(sub))
 	case C.MitmRequestHeader:
-		if rewriteHeader(request.Header, rule) {
+		outcome = rewriteHeader(request.Header, rule)
+		if outcome == outcomeApplied {
 			return request, nil
 		}
 		return nil, nil
 	case C.MitmRequestBody:
-		changed, err := rewriteRequestBody(request, rule)
+		var err error
+		outcome, err = rewriteRequestBody(request, rule, capture)
 		if err != nil {
 			response = session.NewResponse(http.StatusBadRequest, nil)
 			break
 		}
-		if changed {
+		if outcome == outcomeApplied {
 			return request, nil
 		}
 		return nil, nil
 	default:
+		outcome = outcomeSkipped
 		return nil, nil
 	}
 
@@ -115,12 +134,19 @@ func (h *Handler) HandleResponse(session *mitm.Session) *http.Response {
 	if !found {
 		return nil
 	}
+
+	capture := newCapture("response", rule, request, response)
+	outcome := outcomeSkipped
+	defer func() { capture.finish(request, response, outcome) }()
+
 	if script, ok := rule.(*scriptRule); ok {
-		changed, err := rewriteScriptResponse(request, response, script.program)
+		var err error
+		outcome, err = rewriteScriptResponse(request, response, script.program, capture)
 		if err != nil {
-			return session.NewErrorResponse(err)
+			response = session.NewErrorResponse(err)
+			return response
 		}
-		if changed {
+		if outcome == outcomeApplied {
 			return response
 		}
 		return nil
@@ -133,7 +159,8 @@ func (h *Handler) HandleResponse(session *mitm.Session) *http.Response {
 
 	switch rule.RuleType() {
 	case C.MitmResponseHeader:
-		if rewriteHeader(response.Header, rule) {
+		outcome = rewriteHeader(response.Header, rule)
+		if outcome == outcomeApplied {
 			if response.ContentLength >= 0 {
 				response.Header.Set("Content-Length", strconv.FormatInt(response.ContentLength, 10))
 			} else {
@@ -142,11 +169,13 @@ func (h *Handler) HandleResponse(session *mitm.Session) *http.Response {
 			return response
 		}
 	case C.MitmResponseBody:
-		changed, err := rewriteResponseBody(response, rule)
+		var err error
+		outcome, err = rewriteResponseBody(response, rule, capture)
 		if err != nil {
-			return session.NewErrorResponse(err)
+			response = session.NewErrorResponse(err)
+			return response
 		}
-		if changed {
+		if outcome == outcomeApplied {
 			return response
 		}
 	}
@@ -186,19 +215,19 @@ func (h *Handler) matchRewriteRule(url string, isRequest bool) (rr C.Rewrite, su
 	return
 }
 
-func rewriteHeader(header http.Header, rule C.Rewrite) bool {
+func rewriteHeader(header http.Header, rule C.Rewrite) string {
 	if len(header) == 0 {
-		return false
+		return outcomeUnchanged
 	}
 
 	var rawHeader strings.Builder
 	if err := header.Write(&rawHeader); err != nil {
-		return false
+		return outcomeFailed
 	}
 
 	newRawHeader := rule.ReplaceSubPayload(rawHeader.String())
 	if newRawHeader == rawHeader.String() {
-		return false
+		return outcomeUnchanged
 	}
 	// Removing a field may leave a blank line. A MIME reader would treat it
 	// as the end of the header and discard every field after it.
@@ -214,7 +243,7 @@ func rewriteHeader(header http.Header, rule C.Rewrite) bool {
 	reader := textproto.NewReader(bufio.NewReader(strings.NewReader(block.String())))
 	newHeader, err := reader.ReadMIMEHeader()
 	if err != nil {
-		return false
+		return outcomeFailed
 	}
 	for key := range header {
 		header.Del(key)
@@ -222,7 +251,7 @@ func rewriteHeader(header http.Header, rule C.Rewrite) bool {
 	for key, value := range http.Header(newHeader) {
 		header[key] = value
 	}
-	return true
+	return outcomeApplied
 }
 
 // Read one byte past the limit to distinguish an exact fit from an oversized stream.
@@ -270,61 +299,67 @@ func snapshotRewriteBody(body *io.ReadCloser, length int64, encoding string) ([]
 	return decoded, true, nil
 }
 
-func rewriteBody(body *io.ReadCloser, length int64, encoding string, rule C.Rewrite) (size int64, changed bool, err error) {
+func rewriteBody(body *io.ReadCloser, length int64, encoding string, rule C.Rewrite, capture *ruleCapture) (size int64, outcome string, err error) {
 	decoded, ok, err := snapshotRewriteBody(body, length, encoding)
+	if err != nil {
+		return 0, outcomeFailed, err
+	}
 	if !ok {
-		return 0, false, err
+		return 0, outcomeSkipped, nil
 	}
 
 	text := string(decoded)
 	modified := rule.ReplaceSubPayload(text)
+	if capture != nil {
+		capture.body(decoded, []byte(modified))
+	}
 	if modified == text {
-		return 0, false, nil
+		return 0, outcomeUnchanged, nil
 	}
 	*body = io.NopCloser(strings.NewReader(modified))
-	return int64(len(modified)), true, nil
+	return int64(len(modified)), outcomeApplied, nil
 }
 
 func contentEncoding(header http.Header) string {
 	return strings.ToLower(strings.TrimSpace(strings.Join(header.Values("Content-Encoding"), ",")))
 }
 
-func rewriteRequestBody(request *http.Request, rule C.Rewrite) (bool, error) {
+func rewriteRequestBody(request *http.Request, rule C.Rewrite, capture *ruleCapture) (string, error) {
 	if !CanRewriteBody(request.ContentLength, request.Header.Get("Content-Type")) {
-		return false, nil
+		return outcomeSkipped, nil
 	}
 	if encoding := contentEncoding(request.Header); encoding != "" && encoding != "identity" {
-		return false, nil
+		return outcomeSkipped, nil
 	}
 
-	size, changed, err := rewriteBody(&request.Body, request.ContentLength, "", rule)
-	if !changed {
-		return false, err
+	size, outcome, err := rewriteBody(&request.Body, request.ContentLength, "", rule, capture)
+	if outcome != outcomeApplied {
+		return outcome, err
 	}
 	if size == 0 {
 		request.Body = http.NoBody
 	}
 	request.ContentLength = size
 	request.Header.Set("Content-Length", strconv.FormatInt(request.ContentLength, 10))
-	return true, nil
+	return outcomeApplied, nil
 }
 
-func rewriteResponseBody(response *http.Response, rule C.Rewrite) (bool, error) {
+func rewriteResponseBody(response *http.Response, rule C.Rewrite, capture *ruleCapture) (string, error) {
 	if !CanRewriteResponseBody(response.ContentLength, response.Header.Get("Content-Type")) || response.Body == nil || response.Body == http.NoBody {
-		return false, nil
+		return outcomeSkipped, nil
 	}
 	if response.StatusCode == http.StatusPartialContent || (response.StatusCode >= 100 && response.StatusCode < 200) ||
 		(response.Request != nil && response.Request.Method == http.MethodHead) {
-		return false, nil
+		return outcomeSkipped, nil
 	}
 
 	encoding := contentEncoding(response.Header)
 	if encoding != "" && encoding != "identity" && encoding != "gzip" {
-		return false, nil
+		return outcomeSkipped, nil
 	}
-	size, changed, err := rewriteBody(&response.Body, response.ContentLength, encoding, rule)
-	if !changed {
-		return false, err
+	size, outcome, err := rewriteBody(&response.Body, response.ContentLength, encoding, rule, capture)
+	if outcome != outcomeApplied {
+		return outcome, err
 	}
 	response.Header.Del("Content-Encoding")
 	response.ContentLength = size
@@ -332,5 +367,5 @@ func rewriteResponseBody(response *http.Response, rule C.Rewrite) (bool, error) 
 	if len(response.Trailer) == 0 {
 		response.TransferEncoding = nil
 	}
-	return true, nil
+	return outcomeApplied, nil
 }

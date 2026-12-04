@@ -13,20 +13,32 @@ import (
 )
 
 const (
-	maxScriptSource = 64 << 10
+	maxScriptSource = 256 << 10
 	scriptHeapLimit = 16 << 20
 	scriptTimeout   = 250 * time.Millisecond
 )
 
-type scriptMessage struct {
+type scriptRequest struct {
 	URL     string              `json:"url"`
-	Method  string              `json:"method,omitempty"`
-	Status  int                 `json:"status,omitempty"`
+	Method  string              `json:"method"`
 	Headers map[string][]string `json:"headers"`
-	Body    string              `json:"body"`
 }
 
-type scriptProgram struct{ code *quickjs.Program }
+type scriptMessage struct {
+	URL       string              `json:"url"`
+	Method    string              `json:"method,omitempty"`
+	Status    int                 `json:"status,omitempty"`
+	Headers   map[string][]string `json:"headers"`
+	Body      string              `json:"body"`
+	BodyBytes []byte              `json:"-"` // nil selects text mode; a non-nil slice may be empty.
+	Request   *scriptRequest      `json:"request,omitempty"`
+}
+
+type scriptProgram struct {
+	code           *quickjs.Program
+	binaryResponse bool
+	storageScope   string
+}
 
 // ValidateScript checks source syntax without executing profile code.
 func ValidateScript(source string) error {
@@ -36,7 +48,7 @@ func ValidateScript(source string) error {
 
 func compileScript(source string) (*scriptProgram, error) {
 	if len(source) > maxScriptSource {
-		return nil, errors.New("JavaScript source exceeds 64 KiB")
+		return nil, errors.New("JavaScript source exceeds 256 KiB")
 	}
 	if strings.TrimSpace(source) == "" || !utf8.ValidString(source) {
 		return nil, errors.New("expected a UTF-8 JavaScript program defining rewrite(message)")
@@ -45,16 +57,41 @@ func compileScript(source string) (*scriptProgram, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid JavaScript: %w", err)
 	}
-	return &scriptProgram{code}, nil
+	return &scriptProgram{code: code, storageScope: scriptStorageScope(source)}, nil
 }
 
-// All property access, including user-defined getters and toJSON, happens
-// inside the interruptible call. Only a JSON string crosses back into Go.
-const scriptBridge = `((parse, stringify) =>
-	(rewrite, input) => stringify(rewrite(parse(input)))
-)(JSON.parse, JSON.stringify)`
+// Only the bridge-owned result crosses back into Go. All access to user
+// objects, including getters and JSON serialization, is interruptible. The
+// intrinsic typed-array brand getter also works with subclasses and subviews.
+const scriptBridge = `(() => {
+	const parse = JSON.parse, stringify = JSON.stringify
+	const typedArray = Object.getPrototypeOf(Uint8Array.prototype)
+	const brand = Function.call.bind(Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag).get)
+	return (rewrite, input, bytes) => {
+		const message = parse(input)
+		if (bytes == null) {
+			return {__proto__: null, metadata: stringify(rewrite(message))}
+		}
+		delete message.body
+		message.bodyBytes = bytes
+		const result = rewrite(message)
+		if (!result || typeof result !== "object" || "body" in result) return null
+		const bodyBytes = result.bodyBytes
+		if (brand(bodyBytes) !== "Uint8Array") return null
+
+		// request is input-only. Selecting fields also avoids serializing
+		// every numeric index of a Uint8Array into the metadata.
+		const metadata = stringify({__proto__: null, url: result.url,
+			method: result.method, status: result.status, headers: result.headers,
+			body: ""})
+		return {__proto__: null, metadata, bodyBytes}
+	}
+})()`
 
 func (p *scriptProgram) run(input scriptMessage) (scriptMessage, error) {
+	if len(input.BodyBytes) > maxRewriteBodySize {
+		return scriptMessage{}, errScriptMessage
+	}
 	if input.Headers == nil {
 		input.Headers = map[string][]string{}
 	}
@@ -67,28 +104,56 @@ func (p *scriptProgram) run(input scriptMessage) (scriptMessage, error) {
 	defer vm.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), scriptTimeout)
 	defer cancel()
+	if err := installScriptStorage(ctx, vm, p.storageScope); err != nil {
+		return scriptMessage{}, errors.New("JavaScript storage initialization failed")
+	}
 	bridge, err := vm.EvalContext(ctx, scriptBridge)
 	if err != nil {
 		return scriptMessage{}, errors.New("JavaScript initialization failed")
 	}
 	fn, err := vm.RunProgramContext(ctx, p.code)
-	if errors.Is(err, context.DeadlineExceeded) {
+	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 		return scriptMessage{}, errScriptTimeout
 	}
 	if err != nil || fn.Kind() != quickjs.KindFunction {
 		return scriptMessage{}, errors.New("JavaScript did not initialize rewrite(message)")
 	}
-	value, err := bridge.CallContext(ctx, fn, string(data))
-	if errors.Is(err, context.DeadlineExceeded) {
+	var inputBytes any
+	if input.BodyBytes != nil {
+		inputBytes = vm.NewBytes(input.BodyBytes)
+	}
+	value, err := bridge.CallContext(ctx, fn, string(data), inputBytes)
+	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 		return scriptMessage{}, errScriptTimeout
 	}
 	if err != nil {
 		return scriptMessage{}, errors.New("JavaScript execution failed")
 	}
-	if value.Kind() != quickjs.KindString {
+	if value.Kind() != quickjs.KindObject {
 		return scriptMessage{}, errScriptMessage
 	}
-	return decodeScriptMessage(value.String(), input.Method != "")
+	metadata, err := value.Get("metadata")
+	if err != nil || metadata.Kind() != quickjs.KindString {
+		return scriptMessage{}, errScriptMessage
+	}
+	out, err := decodeScriptMessage(metadata.String(), input.Method != "")
+	if err != nil {
+		return scriptMessage{}, err
+	}
+	out.Request = input.Request
+	if input.BodyBytes != nil {
+		view, err := value.Get("bodyBytes")
+		if err != nil {
+			return scriptMessage{}, errScriptMessage
+		}
+		data, ok := view.Bytes()
+		if !ok || len(data) > maxRewriteBodySize {
+			return scriptMessage{}, errScriptMessage
+		}
+		out.BodyBytes = make([]byte, len(data))
+		copy(out.BodyBytes, data)
+	}
+	return out, nil
 }
 
 var errScriptMessage = errors.New("JavaScript returned an invalid message")
