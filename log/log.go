@@ -3,6 +3,7 @@ package log
 import (
 	"fmt"
 	"os"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/observable"
 
@@ -10,12 +11,14 @@ import (
 )
 
 var (
-	logCh  = make(chan Event)
-	source = observable.NewObservable[Event](logCh)
-	level  = INFO
+	logCh           = make(chan Event)
+	source          = observable.NewObservable[Event](logCh)
+	configuredLevel atomic.Int32
+	recordingLevel  atomic.Pointer[LogLevel]
 )
 
 func init() {
+	SetLevel(INFO)
 	log.SetOutput(os.Stdout)
 	log.SetLevel(log.DebugLevel)
 	log.SetFormatter(&log.TextFormatter{
@@ -35,27 +38,19 @@ func (e *Event) Type() string {
 }
 
 func Infoln(format string, v ...any) {
-	event := newLog(INFO, format, v...)
-	logCh <- event
-	print(event)
+	emit(INFO, format, v...)
 }
 
 func Warnln(format string, v ...any) {
-	event := newLog(WARNING, format, v...)
-	logCh <- event
-	print(event)
+	emit(WARNING, format, v...)
 }
 
 func Errorln(format string, v ...any) {
-	event := newLog(ERROR, format, v...)
-	logCh <- event
-	print(event)
+	emit(ERROR, format, v...)
 }
 
 func Debugln(format string, v ...any) {
-	event := newLog(DEBUG, format, v...)
-	logCh <- event
-	print(event)
+	emit(DEBUG, format, v...)
 }
 
 func Fatalln(format string, v ...any) {
@@ -72,33 +67,43 @@ func UnSubscribe(sub observable.Subscription[Event]) {
 }
 
 func Level() LogLevel {
-	return level
+	if minimum := recordingLevel.Load(); minimum != nil {
+		return *minimum
+	}
+	return LogLevel(configuredLevel.Load())
 }
 
 func SetLevel(newLevel LogLevel) {
-	level = newLevel
+	configuredLevel.Store(int32(newLevel))
 }
 
-func print(data Event) {
-	if data.LogLevel < level {
+// SetRecordingLevel lets an embedding app set the minimum severity for both
+// subscribers and stdout, overriding subsequent profile and controller changes.
+func SetRecordingLevel(minimum LogLevel) {
+	recordingLevel.Store(&minimum)
+}
+
+func emit(severity LogLevel, format string, v ...any) {
+	minimum := recordingLevel.Load()
+	if minimum != nil && severity < *minimum {
 		return
 	}
 
-	switch data.LogLevel {
-	case INFO:
-		log.Infoln(data.Payload)
-	case WARNING:
-		log.Warnln(data.Payload)
-	case ERROR:
-		log.Errorln(data.Payload)
-	case DEBUG:
-		log.Debugln(data.Payload)
+	message := fmt.Sprintf(format, v...)
+	logCh <- Event{LogLevel: severity, Payload: message}
+	// Standalone clients can request any severity over the observable. Their
+	// configured level controls stdout independently of those subscriptions.
+	if minimum == nil && severity < LogLevel(configuredLevel.Load()) {
+		return
 	}
-}
-
-func newLog(logLevel LogLevel, format string, v ...any) Event {
-	return Event{
-		LogLevel: logLevel,
-		Payload:  fmt.Sprintf(format, v...),
+	switch severity {
+	case INFO:
+		log.Infoln(message)
+	case WARNING:
+		log.Warnln(message)
+	case ERROR:
+		log.Errorln(message)
+	case DEBUG:
+		log.Debugln(message)
 	}
 }
