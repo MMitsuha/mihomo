@@ -90,8 +90,9 @@ mitm:
   # request-header, request-body, response-header, response-body
   # url 使用正则匹配完整 URL；302/307 的 new 支持 $1、$2 等 URL 捕获组替换
   # header/body 重写的 old 使用正则，new 支持 $1、$2 等捕获组替换；old 不填时默认匹配全部内容
-  # request-js 和 response-js 在对应阶段调用内联的 rewrite(message)，文本正文在 message.body 中
-  # response-js-binary 处理 protobuf 和 application/octet-stream，通过 Uint8Array 类型的 bodyBytes 读写响应正文
+  # request-js 和 response-js 处理文本，request-js-binary 和 response-js-binary 处理 protobuf 和 application/octet-stream
+  # 四种动作均传入字符串 message.body 和 Uint8Array 类型的 message.bodyBytes，两者均可写回
+  # 同时改动两个字段时，编码后的正文须一致。仅修改头部会保留原始正文字节和压缩方式
   # 响应脚本可读取 message.request.headers，脚本可使用 storage.getItem/setItem/removeItem 持久保存字符串
   # 每个脚本最多 256 KiB。传输、解码和返回的正文各限 1 MiB
   # 文本请求改写需要已知长度且未压缩。响应可省略长度，也支持 gzip

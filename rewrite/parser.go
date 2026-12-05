@@ -47,12 +47,16 @@ func ParseRewrite(line RawMitmRule) (C.Rewrite, error) {
 	)
 
 	switch line.Action {
-	case C.MitmRequestJS, C.MitmResponseJS, C.MitmResponseJSBinary:
+	case C.MitmRequestJS, C.MitmRequestJSBinary, C.MitmResponseJS, C.MitmResponseJSBinary:
+		if err := ValidateScriptNetworkHosts(line.NetworkHosts); err != nil {
+			return nil, fmt.Errorf("network-hosts: %w", err)
+		}
 		program, err := compileScript(line.Script)
 		if err != nil {
 			return nil, fmt.Errorf("script: %w", err)
 		}
-		program.binaryResponse = line.Action == C.MitmResponseJSBinary
+		program.binary = line.Action == C.MitmResponseJSBinary || line.Action == C.MitmRequestJSBinary
+		program.networkHosts = append([]string(nil), line.NetworkHosts...)
 		return &scriptRule{RewriteRule: NewRewriteRule(urlRegx, line.Action, nil, ""), program: program}, nil
 	case C.Mitm302, C.Mitm307:
 		rulePayload = line.New

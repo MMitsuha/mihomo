@@ -142,3 +142,87 @@ func TestBinaryResponseScriptMediaType(t *testing.T) {
 		})
 	}
 }
+
+func TestBinaryRequestScriptPreservesWireOnFailureAndHeaderEdit(t *testing.T) {
+	var wire bytes.Buffer
+	gz := gzip.NewWriter(&wire)
+	gz.Write([]byte{255, 0})
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ edit, outcome string }{
+		{"", outcomeApplied},
+		{"m.body = 'text'; m.bodyBytes[1] = 1", outcomeFailed},
+	} {
+		req := testScriptRequest(t, wire.String())
+		req.Header.Set("Content-Type", "application/protobuf")
+		req.Header.Set("Content-Encoding", "gzip")
+		program := httpScript(t, tc.edit+`; m.headers["X-Test"] = ["yes"]; return m`)
+		program.binary = true
+		outcome, err := rewriteScriptRequest(req, program, nil)
+		data, readErr := io.ReadAll(req.Body)
+		if err != nil || readErr != nil || outcome != tc.outcome || !bytes.Equal(wire.Bytes(), data) ||
+			req.ContentLength != int64(wire.Len()) || req.Header.Get("Content-Encoding") != "gzip" ||
+			(req.Header.Get("X-Test") == "yes") != (tc.outcome == outcomeApplied) {
+			t.Fatalf("gzip request after %q: %s, %x, %v, %v", tc.edit, outcome, data, err, readErr)
+		}
+	}
+}
+
+func TestTextScriptCanWriteBytes(t *testing.T) {
+	program := httpScript(t, `if (m.body !== "猫" || m.bodyBytes.length !== 3) throw Error()
+		m.bodyBytes = new Uint8Array([0,255]); return m`)
+	req := testScriptRequest(t, "猫")
+	outcome, err := rewriteScriptRequest(req, program, nil)
+	body, readErr := io.ReadAll(req.Body)
+	if err != nil || readErr != nil || outcome != outcomeApplied || !bytes.Equal(body, []byte{0, 255}) {
+		t.Fatalf("request: outcome %q body %x, error %v/%v", outcome, body, err, readErr)
+	}
+	retry, err := req.GetBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retry.Close()
+	retried, err := io.ReadAll(retry)
+	if err != nil || !bytes.Equal(body, retried) {
+		t.Fatalf("retry: body %x, error %v", retried, err)
+	}
+	res := &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader([]byte("猫"))),
+		ContentLength: 3, Header: http.Header{"Content-Type": {"text/plain"}}}
+	outcome, err = rewriteScriptResponse(req, res, program, nil)
+	body, readErr = io.ReadAll(res.Body)
+	if err != nil || readErr != nil || outcome != outcomeApplied || !bytes.Equal(body, []byte{0, 255}) {
+		t.Fatalf("response: outcome %q body %x, error %v/%v", outcome, body, err, readErr)
+	}
+}
+
+func TestScriptBodyAtSizeLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, mime string
+		data       []byte
+		binary     bool
+	}{
+		{"text", "text/plain", bytes.Repeat([]byte{'a'}, maxRewriteBodySize), false},
+		// Alternating invalid bytes exercise the largest UTF-8 replacement text view.
+		{"binary", "application/octet-stream", bytes.Repeat([]byte{0xff, 0}, maxRewriteBodySize/2), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := httpScript(t, `if (m.bodyBytes.length !== 1048576 || m.body.length !== 1048576) throw Error()
+				return m`)
+			p.binary = tc.binary
+			req := testScriptRequest(t, string(tc.data))
+			req.Header.Set("Content-Type", tc.mime)
+			status, err := rewriteScriptRequest(req, p, nil)
+			b, readErr := io.ReadAll(req.Body)
+			if err != nil || readErr != nil || status != outcomeUnchanged || !bytes.Equal(b, tc.data) {
+				t.Fatalf("request: outcome %s, size %d, error %v/%v", status, len(b), err, readErr)
+			}
+			res := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {tc.mime}}, Body: io.NopCloser(bytes.NewReader(tc.data)), ContentLength: int64(len(tc.data))}
+			status, err = rewriteScriptResponse(req, res, p, nil)
+			b, readErr = io.ReadAll(res.Body)
+			if err != nil || readErr != nil || status != outcomeUnchanged || !bytes.Equal(b, tc.data) {
+				t.Fatalf("response: outcome %s, size %d, error %v/%v", status, len(b), err, readErr)
+			}
+		})
+	}
+}

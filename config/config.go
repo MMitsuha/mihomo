@@ -25,6 +25,7 @@ import (
 	"github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/process"
 	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/component/scriptjob"
 	"github.com/metacubex/mihomo/component/sniffer"
 	"github.com/metacubex/mihomo/component/trie"
 	C "github.com/metacubex/mihomo/constant"
@@ -213,6 +214,7 @@ type Config struct {
 	Sniffer       *sniffer.Config
 	TLS           *TLS
 	Mitm          *C.MitmConfig
+	ScriptJobs    []scriptjob.Definition
 }
 
 type RawCors struct {
@@ -404,11 +406,12 @@ type RawTLS struct {
 }
 
 type RawMitm struct {
-	Enable             bool                     `yaml:"enable" json:"enable"`
-	Domain             []string                 `yaml:"domain" json:"domain"`
-	Ports              []uint16                 `yaml:"ports" json:"ports"`
-	EncryptedSNIPolicy C.MitmEncryptedSNIPolicy `yaml:"encrypted-sni-policy" json:"encrypted-sni-policy"`
-	Rules              []rewrite.RawMitmRule    `yaml:"rules" json:"rules"`
+	Enable             bool                      `yaml:"enable" json:"enable"`
+	Domain             []string                  `yaml:"domain" json:"domain"`
+	Ports              []uint16                  `yaml:"ports" json:"ports"`
+	EncryptedSNIPolicy C.MitmEncryptedSNIPolicy  `yaml:"encrypted-sni-policy" json:"encrypted-sni-policy"`
+	Rules              []rewrite.RawMitmRule     `yaml:"rules" json:"rules"`
+	Jobs               []scriptjob.RawDefinition `yaml:"jobs" json:"jobs"`
 }
 
 type RawConfig struct {
@@ -718,6 +721,10 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 		return nil, err
 	}
 	config.Mitm = mitmCfg
+	config.ScriptJobs, err = scriptjob.Parse(rawCfg.Mitm.Jobs)
+	if err != nil {
+		return nil, err
+	}
 
 	subRules, err := parseSubRules(rawCfg, proxies, ruleProviders)
 	if err != nil {

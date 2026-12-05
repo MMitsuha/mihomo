@@ -39,6 +39,7 @@ mitm:
     - {url: C, action: reject, old: '[', enabled: true, author: Example, description: Sample}
     - {url: E, action: response-header, enabled: false}
     - {url: D, action: response-header}
+    - {url: G, action: request-js-binary, script: 'function rewrite(m) { return m }'}
     - {url: F, action: response-js-binary, script: 'function rewrite(m) { return m }'}
     - {url: '', action: '307', new: ''}
 `))
@@ -58,7 +59,7 @@ mitm:
 		response = append(response, rule.URLRegx().String())
 		return false
 	})
-	if !slices.Equal(request, []string{"A", "C", ""}) || !slices.Equal(response, []string{"B", "D", "F"}) {
+	if !slices.Equal(request, []string{"A", "C", "G", ""}) || !slices.Equal(response, []string{"B", "D", "F"}) {
 		t.Fatalf("compiled request order %q, response order %q", request, response)
 	}
 }

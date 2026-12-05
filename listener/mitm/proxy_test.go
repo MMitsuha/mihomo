@@ -759,3 +759,94 @@ func TestHandleHTTPSHTTP2ResponseBodyRewriteUnknownLength(t *testing.T) {
 		t.Fatalf("expected original location to be removed, got %q", got)
 	}
 }
+
+func TestBinaryScriptRoundTrip(t *testing.T) {
+	rules := []rewrite.RawMitmRule{
+		{Url: ".*", Action: C.MitmRequestJSBinary, Script: `function rewrite(m) {
+			if (m.body !== "\uFFFD\0A" || m.bodyBytes[0] !== 255) throw Error()
+			m.bodyBytes = m.bodyBytes.subarray(0, 2)
+			return m
+		}`},
+		{Url: ".*", Action: C.MitmResponseJSBinary, Script: `function rewrite(m) {
+			if (m.body !== "\uFFFD\0" || m.bodyBytes[1] !== 0) throw Error()
+			m.body = "猫"
+			return m
+		}`},
+	}
+	testScriptBodyWireRoundTrip(t, rules, "application/octet-stream", "\xff\x00A", "\xff\x00", "\xff\x00", "猫")
+}
+
+func TestTextScriptByteWritesRoundTrip(t *testing.T) {
+	const edit = `function rewrite(m) {
+		if (m.body !== "A" || m.bodyBytes[0] !== 65) throw Error()
+		m.bodyBytes = new Uint8Array([255, 0]); return m
+	}`
+	rules := []rewrite.RawMitmRule{
+		{Url: ".*", Action: C.MitmRequestJS, Script: edit},
+		{Url: ".*", Action: C.MitmResponseJS, Script: edit},
+	}
+	testScriptBodyWireRoundTrip(t, rules, "text/plain", "A", "\xff\x00", "A", "\xff\x00")
+}
+
+func testScriptBodyWireRoundTrip(t *testing.T, rawRules []rewrite.RawMitmRule, mime, clientRequest, upstreamRequest, upstreamResponse, clientResponse string) {
+	t.Helper()
+	rules, err := rewrite.ParseRewriteRules(rawRules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel := tunnelFunc(func(conn net.Conn, _ *C.Metadata) {
+		defer conn.Close()
+		req, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		b, err := io.ReadAll(req.Body)
+		req.Body.Close()
+		if err != nil || string(b) != upstreamRequest || req.ContentLength != int64(len(upstreamRequest)) {
+			t.Errorf("upstream got %x with length %d, error %v", b, req.ContentLength, err)
+			return
+		}
+		fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n%s", mime, len(upstreamResponse), upstreamResponse)
+	})
+
+	for _, proto := range []string{"HTTP1", "HTTP2"} {
+		t.Run(proto, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			client.SetDeadline(time.Now().Add(5 * time.Second))
+			go mitm.HandleConn(server, &C.Metadata{Host: "echo.example", DstPort: 80}, tunnel,
+				&mitm.Option{Handler: rewrite.NewHandler(rules)})
+			req, err := http.NewRequest("POST", "http://echo.example/", strings.NewReader(clientRequest))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", mime)
+			var res *http.Response
+			if proto == "HTTP2" {
+				cc, err := (&http.Http2Transport{}).NewClientConn(client)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cc.Close()
+				res, err = cc.RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := req.Write(client); err != nil {
+					t.Fatal(err)
+				}
+				res, err = http.ReadResponse(bufio.NewReader(client), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			defer res.Body.Close()
+			b, err := io.ReadAll(res.Body)
+			if err != nil || string(b) != clientResponse || res.ContentLength != int64(len(clientResponse)) {
+				t.Fatalf("client got %x with length %d, error %v", b, res.ContentLength, err)
+			}
+		})
+	}
+}

@@ -23,6 +23,7 @@ var RewriteTypeMapping = map[string]RewriteType{
 	MitmRequestJS.String():        MitmRequestJS,
 	MitmResponseJS.String():       MitmResponseJS,
 	MitmResponseJSBinary.String(): MitmResponseJSBinary,
+	MitmRequestJSBinary.String():  MitmRequestJSBinary,
 }
 
 const (
@@ -44,6 +45,7 @@ const (
 	MitmRequestJS
 	MitmResponseJS
 	MitmResponseJSBinary
+	MitmRequestJSBinary
 )
 
 type RewriteType int
@@ -110,6 +112,8 @@ func (rt RewriteType) String() string {
 		return "request-js"
 	case MitmResponseJS:
 		return "response-js"
+	case MitmRequestJSBinary:
+		return "request-js-binary"
 	case MitmResponseJSBinary:
 		return "response-js-binary"
 	default:

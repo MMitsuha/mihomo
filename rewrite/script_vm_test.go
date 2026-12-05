@@ -89,7 +89,7 @@ func TestScriptBundledSourceSize(t *testing.T) {
 
 func TestScriptBinarySubarrayAndRequestContext(t *testing.T) {
 	p, err := compileScript(`function rewrite(m) {
-		if ('body' in m || !(m.bodyBytes instanceof Uint8Array)) throw 0
+		if (m.body !== '\x04\x05\x00\x06' || !(m.bodyBytes instanceof Uint8Array)) throw 0
 		if (m.request.method !== 'POST' || m.request.url !== m.url ||
 		    m.request.headers['User-Agent'][0] !== 'client') throw 0
 		m.request.headers['User-Agent'][0] = 'ignored'
@@ -123,7 +123,7 @@ func TestScriptBinaryBoundsAndKinds(t *testing.T) {
 		{"oversize output", "m.bodyBytes = new Uint8Array((1<<20)+1)", 1, false},
 		{"wrong view", "m.bodyBytes = new Int8Array(1)", 1, false},
 		{"missing bytes", "delete m.bodyBytes", 1, false},
-		{"ambiguous body", "m.body = ''", 1, false},
+		{"conflicting edits", "m.body = 'text'; m.bodyBytes[0] = 1", 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := compileScript("function rewrite(m){" + tc.edit + "; return m}")

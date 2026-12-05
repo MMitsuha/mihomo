@@ -25,6 +25,7 @@ import (
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/resource"
+	"github.com/metacubex/mihomo/component/scriptjob"
 	"github.com/metacubex/mihomo/component/sniffer"
 	"github.com/metacubex/mihomo/component/trie"
 	"github.com/metacubex/mihomo/component/updater"
@@ -86,6 +87,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	defer mux.Unlock()
 	log.SetLevel(cfg.General.LogLevel)
 
+	scriptjob.Active.Replace(nil)
 	tunnel.OnSuspend()
 
 	ca.ResetCertificate()
@@ -121,6 +123,9 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
+	if cfg.Mitm != nil && cfg.Mitm.Enable {
+		scriptjob.Active.Replace(cfg.ScriptJobs)
+	}
 }
 
 func initInnerTcp() {
@@ -535,6 +540,9 @@ func updateIPTables(cfg *config.Config) {
 }
 
 func Shutdown() {
+	mux.Lock()
+	defer mux.Unlock()
+	scriptjob.Active.Replace(nil)
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()

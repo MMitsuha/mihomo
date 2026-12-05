@@ -1,6 +1,7 @@
 package rewrite
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,15 +30,16 @@ type scriptMessage struct {
 	Method    string              `json:"method,omitempty"`
 	Status    int                 `json:"status,omitempty"`
 	Headers   map[string][]string `json:"headers"`
-	Body      string              `json:"body"`
-	BodyBytes []byte              `json:"-"` // nil selects text mode; a non-nil slice may be empty.
+	Body      string              `json:"-"`
+	BodyBytes []byte              `json:"-"` // A non-nil slice carries the exact wire payload after content decoding.
 	Request   *scriptRequest      `json:"request,omitempty"`
 }
 
 type scriptProgram struct {
-	code           *quickjs.Program
-	binaryResponse bool
-	storageScope   string
+	code         *quickjs.Program
+	binary       bool
+	storageScope string
+	networkHosts []string
 }
 
 // ValidateScript checks source syntax without executing profile code.
@@ -47,13 +49,17 @@ func ValidateScript(source string) error {
 }
 
 func compileScript(source string) (*scriptProgram, error) {
+	return compileScriptEntry(source, "rewrite")
+}
+
+func compileScriptEntry(source, entry string) (*scriptProgram, error) {
 	if len(source) > maxScriptSource {
 		return nil, errors.New("JavaScript source exceeds 256 KiB")
 	}
 	if strings.TrimSpace(source) == "" || !utf8.ValidString(source) {
-		return nil, errors.New("expected a UTF-8 JavaScript program defining rewrite(message)")
+		return nil, fmt.Errorf("expected a UTF-8 JavaScript program defining %s", entry)
 	}
-	code, err := quickjs.Compile("rewrite.js", source+"\n;typeof rewrite === 'function' ? rewrite : undefined")
+	code, err := quickjs.Compile(entry+".js", source+"\n;typeof "+entry+" === 'function' ? "+entry+" : undefined")
 	if err != nil {
 		return nil, fmt.Errorf("invalid JavaScript: %w", err)
 	}
@@ -67,28 +73,32 @@ const scriptBridge = `(() => {
 	const parse = JSON.parse, stringify = JSON.stringify
 	const typedArray = Object.getPrototypeOf(Uint8Array.prototype)
 	const brand = Function.call.bind(Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag).get)
-	return (rewrite, input, bytes) => {
+	return (rewrite, input, text, bytes) => {
 		const message = parse(input)
-		if (bytes == null) {
-			return {__proto__: null, metadata: stringify(rewrite(message))}
-		}
-		delete message.body
+		message.body = text
 		message.bodyBytes = bytes
-		const result = rewrite(message)
-		if (!result || typeof result !== "object" || "body" in result) return null
-		const bodyBytes = result.bodyBytes
-		if (brand(bodyBytes) !== "Uint8Array") return null
+		let result = rewrite(message)
+		if (result && typeof result.toJSON === "function") result = result.toJSON("")
+		if (!result || typeof result !== "object") return null
+		const hasText = "body" in result, hasBytes = "bodyBytes" in result
+		if ((!hasText && !hasBytes) || (result === message && (!hasText || !hasBytes))) return null
+		const body = hasText ? result.body : text
+		const bodyBytes = hasBytes ? result.bodyBytes : null
+		if (typeof body !== "string" || (hasBytes && brand(bodyBytes) !== "Uint8Array")) return null
 
-		// request is input-only. Selecting fields also avoids serializing
-		// every numeric index of a Uint8Array into the metadata.
+		// Serialize only the HTTP metadata. Typed arrays can have a million
+		// enumerable indices, and arbitrary binary input need not be UTF-8.
 		const metadata = stringify({__proto__: null, url: result.url,
-			method: result.method, status: result.status, headers: result.headers,
-			body: ""})
-		return {__proto__: null, metadata, bodyBytes}
+			method: result.method, status: result.status, headers: result.headers})
+		return {__proto__: null, metadata, body: body === text ? null : body, bodyBytes}
 	}
 })()`
 
 func (p *scriptProgram) run(input scriptMessage) (scriptMessage, error) {
+	return p.runContext(context.Background(), input)
+}
+
+func (p *scriptProgram) runContext(parent context.Context, input scriptMessage) (scriptMessage, error) {
 	if len(input.BodyBytes) > maxRewriteBodySize {
 		return scriptMessage{}, errScriptMessage
 	}
@@ -100,29 +110,18 @@ func (p *scriptProgram) run(input scriptMessage) (scriptMessage, error) {
 		return scriptMessage{}, errors.New("JavaScript input could not be encoded")
 	}
 
-	vm := quickjs.New(quickjs.WithMemoryLimit(scriptHeapLimit), quickjs.WithMaxCallDepth(256), quickjs.WithoutCodeGeneration())
-	defer vm.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), scriptTimeout)
-	defer cancel()
-	if err := installScriptStorage(ctx, vm, p.storageScope); err != nil {
-		return scriptMessage{}, errors.New("JavaScript storage initialization failed")
-	}
-	bridge, err := vm.EvalContext(ctx, scriptBridge)
+	execution, err := p.start(parent, scriptBridge)
 	if err != nil {
-		return scriptMessage{}, errors.New("JavaScript initialization failed")
+		return scriptMessage{}, err
 	}
-	fn, err := vm.RunProgramContext(ctx, p.code)
-	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-		return scriptMessage{}, errScriptTimeout
+	defer execution.close()
+	ctx, vm, fn, bridge := execution.ctx, execution.vm, execution.entry, execution.bridge
+	raw := input.BodyBytes
+	if raw == nil {
+		raw = []byte(input.Body)
 	}
-	if err != nil || fn.Kind() != quickjs.KindFunction {
-		return scriptMessage{}, errors.New("JavaScript did not initialize rewrite(message)")
-	}
-	var inputBytes any
-	if input.BodyBytes != nil {
-		inputBytes = vm.NewBytes(input.BodyBytes)
-	}
-	value, err := bridge.CallContext(ctx, fn, string(data), inputBytes)
+	text := strings.ToValidUTF8(string(raw), "\uFFFD")
+	value, err := bridge.CallContext(ctx, fn, string(data), text, vm.NewBytes(raw))
 	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 		return scriptMessage{}, errScriptTimeout
 	}
@@ -141,23 +140,52 @@ func (p *scriptProgram) run(input scriptMessage) (scriptMessage, error) {
 		return scriptMessage{}, err
 	}
 	out.Request = input.Request
-	if input.BodyBytes != nil {
-		view, err := value.Get("bodyBytes")
-		if err != nil {
-			return scriptMessage{}, errScriptMessage
-		}
-		data, ok := view.Bytes()
-		if !ok || len(data) > maxRewriteBodySize {
-			return scriptMessage{}, errScriptMessage
-		}
-		out.BodyBytes = make([]byte, len(data))
-		copy(out.BodyBytes, data)
+	payload, err := scriptResultBody(value, raw)
+	if err != nil {
+		return scriptMessage{}, err
+	}
+	if input.BodyBytes == nil {
+		out.Body = string(payload)
+	} else {
+		out.BodyBytes = payload
 	}
 	return out, nil
 }
 
 var errScriptMessage = errors.New("JavaScript returned an invalid message")
 var errScriptTimeout = errors.New("JavaScript execution timed out")
+
+// Both fields start as views of the input. A change to either can be
+// returned; simultaneous edits must agree on the bytes to send.
+func scriptResultBody(value quickjs.Value, original []byte) ([]byte, error) {
+	result := original
+	view, err := value.Get("bodyBytes")
+	if err != nil {
+		return nil, errScriptMessage
+	}
+	if view.Kind() != quickjs.KindNull {
+		b, ok := view.Bytes()
+		if !ok || len(b) > maxRewriteBodySize {
+			return nil, errScriptMessage
+		}
+		if !bytes.Equal(b, original) {
+			result = make([]byte, len(b))
+			copy(result, b)
+		}
+	}
+	text, err := value.Get("body")
+	if err != nil {
+		return nil, errScriptMessage
+	}
+	if text.Kind() == quickjs.KindString {
+		replacement := []byte(text.String())
+		if len(replacement) > maxRewriteBodySize || (!bytes.Equal(original, result) && !bytes.Equal(result, replacement)) {
+			return nil, errScriptMessage
+		}
+		return replacement, nil
+	}
+	return result, nil
+}
 
 func decodeScriptMessage(data string, isRequest bool) (scriptMessage, error) {
 	// Pointers distinguish absent and null fields from valid empty strings.
@@ -166,13 +194,12 @@ func decodeScriptMessage(data string, isRequest bool) (scriptMessage, error) {
 		Method  *string              `json:"method"`
 		Status  *int                 `json:"status"`
 		Headers map[string][]*string `json:"headers"`
-		Body    *string              `json:"body"`
 	}
 	dec := json.NewDecoder(strings.NewReader(data))
-	if err := dec.Decode(&fields); err != nil || fields.URL == nil || fields.Body == nil || fields.Headers == nil {
+	if err := dec.Decode(&fields); err != nil || fields.URL == nil || fields.Headers == nil {
 		return scriptMessage{}, errScriptMessage
 	}
-	out := scriptMessage{URL: *fields.URL, Body: *fields.Body, Headers: make(map[string][]string, len(fields.Headers))}
+	out := scriptMessage{URL: *fields.URL, Headers: make(map[string][]string, len(fields.Headers))}
 	if isRequest {
 		if fields.Method == nil || fields.Status != nil {
 			return scriptMessage{}, errScriptMessage

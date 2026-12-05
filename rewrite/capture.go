@@ -99,7 +99,7 @@ func (c *ruleCapture) body(before, after []byte) {
 	if c == nil {
 		return
 	}
-	binary := c.event.Action == C.MitmResponseJSBinary.String()
+	binary := c.event.Action == C.MitmResponseJSBinary.String() || c.event.Action == C.MitmRequestJSBinary.String()
 	if before != nil {
 		c.event.Before.Body, c.event.Before.BodyState = captureBody(before, binary)
 	}

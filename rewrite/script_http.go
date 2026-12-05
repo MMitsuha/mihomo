@@ -89,14 +89,14 @@ func (s scriptLog) write(emit func(string, ...any), outcome string) {
 	emit("[MITM] %s %s: %s", s.action, s.host, outcome)
 }
 
-func runMessageScript(p *scriptProgram, input scriptMessage, event scriptLog) (scriptMessage, string) {
+func runMessageScript(ctx context.Context, p *scriptProgram, input scriptMessage, event scriptLog) (scriptMessage, string) {
 	headers, ok := scriptHeaders(input.Headers, true)
 	if !ok || !utf8.ValidString(input.URL) {
 		event.write(log.Debugln, "skipped: invalid input URL or headers")
 		return scriptMessage{}, outcomeSkipped
 	}
 	input.Headers = headers
-	result, err := p.run(input)
+	result, err := p.runContext(ctx, input)
 	if err != nil {
 		// run exposes only fixed diagnostics. Exceptions may contain the body.
 		event.write(log.Warnln, err.Error())
@@ -135,7 +135,7 @@ func runMessageScript(p *scriptProgram, input scriptMessage, event scriptLog) (s
 	return result, outcomeApplied
 }
 
-// Binary response rules opt into complete protobuf messages and opaque byte payloads.
+// Binary rules opt into complete protobuf messages and opaque byte payloads.
 // Streaming formats such as gRPC use their own framing and do not enter this path.
 func binaryScriptContentType(contentType string) bool {
 	mediaType, _, err := mime.ParseMediaType(contentType)
@@ -151,7 +151,7 @@ func binaryScriptContentType(contentType string) bool {
 
 func scriptBody(body *io.ReadCloser, length int64, h http.Header, event scriptLog) ([]byte, bool, error) {
 	contentType := h.Get("Content-Type")
-	binary := event.action == C.MitmResponseJSBinary
+	binary := event.action == C.MitmResponseJSBinary || event.action == C.MitmRequestJSBinary
 	if binary && !binaryScriptContentType(contentType) {
 		event.write(log.Debugln, "skipped: unsupported body type, encoding or size")
 		return nil, false, nil
@@ -166,7 +166,7 @@ func scriptBody(body *io.ReadCloser, length int64, h http.Header, event scriptLo
 		eligible = CanRewriteBody(length, contentType) && (encoding == "" || encoding == "identity")
 	case C.MitmResponseJS:
 		eligible = CanRewriteResponseBody(length, contentType)
-	case C.MitmResponseJSBinary:
+	case C.MitmRequestJSBinary, C.MitmResponseJSBinary:
 		eligible = length <= maxRewriteBodySize
 	}
 	if !eligible || (encoding != "" && encoding != "identity" && encoding != "gzip") {
@@ -217,7 +217,11 @@ func replaceScriptBody(data []byte, h http.Header) (io.ReadCloser, int64) {
 }
 
 func rewriteScriptRequest(req *http.Request, p *scriptProgram, capture *ruleCapture) (string, error) {
-	event := scriptLog{C.MitmRequestJS, logHost(req.URL)}
+	action := C.MitmRequestJS
+	if p.binary {
+		action = C.MitmRequestJSBinary
+	}
+	event := scriptLog{action, logHost(req.URL)}
 	if !scriptMethod(req.Method) || req.Header.Get("Upgrade") != "" || req.URL == nil {
 		event.write(log.Debugln, "skipped: unsupported request")
 		return outcomeSkipped, nil
@@ -238,7 +242,7 @@ func rewriteScriptRequest(req *http.Request, p *scriptProgram, capture *ruleCapt
 	if capture != nil {
 		defer func() { capture.body(body, afterBody) }()
 	}
-	out, outcome := runMessageScript(p, scriptMessage{URL: req.URL.String(), Method: req.Method, Headers: req.Header, Body: string(body)}, event)
+	out, outcome := runMessageScript(req.Context(), p, scriptMessage{URL: req.URL.String(), Method: req.Method, Headers: req.Header, BodyBytes: body}, event)
 	if outcome != outcomeApplied {
 		return outcome, nil
 	}
@@ -251,20 +255,20 @@ func rewriteScriptRequest(req *http.Request, p *scriptProgram, capture *ruleCapt
 		event.write(log.Warnln, "rejected: disallowed request URL")
 		return outcomeFailed, nil
 	}
-	if string(body) != out.Body {
+	if !bytes.Equal(body, out.BodyBytes) {
 		if len(req.Trailer) != 0 {
 			event.write(log.Warnln, "rejected: cannot replace body with trailers")
 			return outcomeFailed, nil
 		}
-		afterBody = []byte(out.Body)
+		afterBody = out.BodyBytes
 		req.Body, req.ContentLength = replaceScriptBody(afterBody, out.Headers)
 		if req.GetBody != nil {
-			replacement := out.Body
+			replacement := out.BodyBytes
 			req.GetBody = func() (io.ReadCloser, error) {
-				if replacement == "" {
+				if len(replacement) == 0 {
 					return http.NoBody, nil
 				}
-				return io.NopCloser(strings.NewReader(replacement)), nil
+				return io.NopCloser(bytes.NewReader(replacement)), nil
 			}
 		}
 		req.TransferEncoding = nil
@@ -276,7 +280,7 @@ func rewriteScriptRequest(req *http.Request, p *scriptProgram, capture *ruleCapt
 
 func rewriteScriptResponse(req *http.Request, res *http.Response, p *scriptProgram, capture *ruleCapture) (string, error) {
 	action := C.MitmResponseJS
-	if p.binaryResponse {
+	if p.binary {
 		action = C.MitmResponseJSBinary
 	}
 	event := scriptLog{action, logHost(req.URL)}
@@ -310,15 +314,10 @@ func rewriteScriptResponse(req *http.Request, res *http.Response, p *scriptProgr
 		return outcomeSkipped, nil
 	}
 	input := scriptMessage{
-		URL: originalURL, Status: res.StatusCode, Headers: res.Header,
+		URL: originalURL, Status: res.StatusCode, Headers: res.Header, BodyBytes: body,
 		Request: &scriptRequest{URL: originalURL, Method: req.Method, Headers: requestHeaders},
 	}
-	if p.binaryResponse {
-		input.BodyBytes = body
-	} else {
-		input.Body = string(body)
-	}
-	out, outcome := runMessageScript(p, input, event)
+	out, outcome := runMessageScript(req.Context(), p, input, event)
 	if outcome != outcomeApplied {
 		return outcome, nil
 	}
@@ -327,9 +326,6 @@ func rewriteScriptResponse(req *http.Request, res *http.Response, p *scriptProgr
 		return outcomeFailed, nil
 	}
 	replacement := out.BodyBytes
-	if !p.binaryResponse {
-		replacement = []byte(out.Body)
-	}
 	empty := out.Status == http.StatusNoContent || out.Status == http.StatusResetContent || out.Status == http.StatusNotModified
 	if (req.Method == http.MethodHead || empty) && len(replacement) != 0 {
 		event.write(log.Warnln, "rejected: response cannot have a body")
