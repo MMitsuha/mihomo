@@ -17,6 +17,27 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// autoLatencyTestEnabled gates the latency checks mihomo starts on its
+// own: the background round that runs when a provider or a compatible
+// group is initialised, and the periodic ticker rounds that follow. The
+// host app flips the flag from its runtime settings on every Start /
+// Reload. Manual tests (controller API) and the dial-failure recovery
+// check in outboundgroup do not go through these entry points and stay
+// unaffected.
+var autoLatencyTestEnabled = atomic.NewBool(true)
+
+// SetAutoLatencyTestEnabled turns mihomo-initiated node latency checks on
+// or off for the whole process.
+func SetAutoLatencyTestEnabled(enabled bool) {
+	autoLatencyTestEnabled.Store(enabled)
+}
+
+// AutoLatencyTestEnabled reports whether mihomo-initiated node latency
+// checks are currently allowed.
+func AutoLatencyTestEnabled() bool {
+	return autoLatencyTestEnabled.Load()
+}
+
 type HealthCheckOption struct {
 	URL      string
 	Interval uint
@@ -43,9 +64,10 @@ type HealthCheck struct {
 }
 
 func (hc *HealthCheck) startBackgroundCheck() {
-	if !memorypressure.BackgroundPaused() {
-		go hc.check(true)
+	if !autoLatencyTestEnabled.Load() || memorypressure.BackgroundPaused() {
+		return
 	}
+	go hc.check(true)
 }
 
 func (hc *HealthCheck) process() {
@@ -54,7 +76,7 @@ func (hc *HealthCheck) process() {
 	for {
 		select {
 		case <-ticker.C:
-			if memorypressure.BackgroundPaused() {
+			if memorypressure.BackgroundPaused() || !autoLatencyTestEnabled.Load() {
 				continue
 			}
 			lastTouch := hc.lastTouch.Load()
