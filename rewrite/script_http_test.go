@@ -40,9 +40,11 @@ func TestScriptExecutionLog(t *testing.T) {
 			var err error
 			if tc.action == "request-js" {
 				_, err = rewriteScriptRequest(req, program, nil)
+				defer req.Body.Close()
 			} else {
 				res := &http.Response{StatusCode: 200, Header: req.Header.Clone(), Body: http.NoBody}
 				_, err = rewriteScriptResponse(req, res, program, nil)
+				defer res.Body.Close()
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -200,6 +202,7 @@ func TestScriptResponseWithoutBody(t *testing.T) {
 			req.Method = tc.method
 			res := &http.Response{StatusCode: tc.old, Body: http.NoBody, ContentLength: 42, Header: http.Header{"Content-Length": {"42"}}}
 			_, err := rewriteScriptResponse(req, res, httpScript(t, tc.script), nil)
+			defer res.Body.Close()
 			if err != nil || res.StatusCode != tc.status || res.ContentLength != tc.length {
 				t.Fatalf("status %d length %d error %v", res.StatusCode, res.ContentLength, err)
 			}
@@ -234,8 +237,8 @@ func TestScriptSlotPreservesQueuedStreams(t *testing.T) {
 
 	original := req.Body
 	outcome, err := rewriteScriptRequest(req, program, nil)
-	if err != nil || outcome == outcomeApplied || req.Body != original {
-		t.Fatal("queued request consumed its body")
+	if err != nil || outcome != outcomeSkipped {
+		t.Fatalf("queued request: %s, %v", outcome, err)
 	}
 	ctx, cancel := context.WithCancel(req.Context())
 	cancel()
@@ -244,11 +247,99 @@ func TestScriptSlotPreservesQueuedStreams(t *testing.T) {
 	if err != nil || outcome == outcomeApplied || res.Body != original {
 		t.Fatal("canceled response consumed its body")
 	}
+	wire, err := io.ReadAll(req.Body)
+	if err != nil || string(wire) != "original" {
+		t.Fatalf("queued request body = %q, %v", wire, err)
+	}
 
 	release()
+	req = testScriptRequest(t, "original")
 	outcome, err = rewriteScriptRequest(req, program, nil)
+	defer req.Body.Close()
 	if err != nil || outcome != outcomeApplied {
 		t.Fatalf("slot was not reusable: outcome %s, error %v", outcome, err)
+	}
+}
+
+func TestSlowScriptBodiesLeaveExecutionSlotsAvailable(t *testing.T) {
+	program := httpScript(t, `m.headers["X-Script"] = ["yes"]; return m`)
+	finish := make(chan struct{})
+	defer close(finish)
+	for i := 0; i < scriptSlotCount; i++ {
+		req := testScriptRequest(t, "")
+		body, producer := io.Pipe()
+		t.Cleanup(func() { _ = body.Close() })
+		started, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer producer.Close()
+			_, _ = io.WriteString(producer, "prefix")
+			close(started)
+			<-finish
+			_, _ = io.WriteString(producer, "suffix")
+		}()
+		res := &http.Response{StatusCode: 200, Body: body, ContentLength: -1, Header: http.Header{"Content-Type": {"text/plain"}}}
+		go func() {
+			defer close(done)
+			_, _ = rewriteScriptResponse(req, res, program, nil)
+			defer res.Body.Close()
+			wire, err := io.ReadAll(res.Body)
+			if err != nil || string(wire) != "prefixsuffix" {
+				t.Errorf("slow response body = %q, %v", wire, err)
+			}
+		}()
+		t.Cleanup(func() { <-done })
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("script did not start reading the response")
+		}
+	}
+	req := testScriptRequest(t, "ready")
+	outcome, err := rewriteScriptRequest(req, program, nil)
+	defer req.Body.Close()
+	if err != nil || outcome != outcomeApplied || req.Header.Get("X-Script") != "yes" {
+		t.Errorf("unrelated request = %s, %v", outcome, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, err := RunScriptTask(ctx, `function run() { return "ready" }`, "manual", "", nil)
+	if err != nil || result != "ready" {
+		t.Errorf("unrelated task = %q, %v", result, err)
+	}
+}
+
+func TestScriptBodyBufferLimitPreservesOversizedStreams(t *testing.T) {
+	program := httpScript(t, `m.headers["X-Script"] = ["yes"]; return m`)
+	req := testScriptRequest(t, "")
+	wire := strings.Repeat("x", maxRewriteBodySize+7)
+	var first io.Reader
+	for i := 0; i < scriptBodySlotCount; i++ {
+		body := io.NopCloser(strings.NewReader(wire))
+		res := &http.Response{StatusCode: 200, Body: body, ContentLength: -1, Header: http.Header{"Content-Type": {"text/plain"}}}
+		outcome, err := rewriteScriptResponse(req, res, program, nil)
+		defer res.Body.Close()
+		if err != nil || outcome != outcomeSkipped || res.Body == body {
+			t.Fatalf("oversized response = %s, %v", outcome, err)
+		}
+		if i == 0 {
+			first = res.Body
+		}
+	}
+	request := testScriptRequest(t, "available")
+	before := request.Body
+	outcome, err := rewriteScriptRequest(request, program, nil)
+	defer request.Body.Close()
+	if err != nil || outcome != outcomeSkipped || request.Body != before {
+		t.Fatalf("request with saturated body buffers = %s, %v", outcome, err)
+	}
+	forwarded, err := io.ReadAll(first)
+	if err != nil || string(forwarded) != wire {
+		t.Fatalf("forwarded oversized body = %d bytes, %v", len(forwarded), err)
+	}
+	outcome, err = rewriteScriptRequest(request, program, nil)
+	defer request.Body.Close()
+	if err != nil || outcome != outcomeApplied {
+		t.Fatalf("request after freeing a body buffer = %s, %v", outcome, err)
 	}
 }
 

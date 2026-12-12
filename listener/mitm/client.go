@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/url"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	N "github.com/metacubex/mihomo/common/net"
@@ -17,12 +18,14 @@ import (
 
 type mitmUserAgentContextKey struct{}
 
+const http1ResponseHeaderTimeout = 30 * time.Second
+
 func newServerTransport(source net.Addr, baseMetadata *C.Metadata, tunnel C.Tunnel, allowHTTP2 bool) (*http.Transport, error) {
 	tlsConfig, err := ca.GetTLSConfig(ca.Option{})
 	if err != nil {
 		return nil, err
 	}
-	return &http.Transport{
+	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			userAgent, _ := ctx.Value(mitmUserAgentContextKey{}).(string)
 			return newTunnelConn(ctx, address, source, baseMetadata, tunnel, userAgent)
@@ -32,7 +35,11 @@ func newServerTransport(source net.Addr, baseMetadata *C.Metadata, tunnel C.Tunn
 		DisableCompression:  true,
 		Proxy:               nil,
 		TLSHandshakeTimeout: C.DefaultTLSTimeout,
-	}, nil
+	}
+	if !allowHTTP2 {
+		transport.ResponseHeaderTimeout = http1ResponseHeaderTimeout
+	}
+	return transport, nil
 }
 
 func dialRelayConn(request *http.Request, source net.Addr, baseMetadata *C.Metadata, tunnel C.Tunnel) (*N.BufferedConn, error) {

@@ -3,6 +3,7 @@ package scriptjob
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"slices"
@@ -24,6 +25,7 @@ type RawDefinition struct {
 }
 
 type Info struct {
+	ID   string `json:"id"`
 	Name string `json:"name"`
 	Cron string `json:"cron,omitempty"`
 }
@@ -115,6 +117,8 @@ type Registry struct {
 
 var Active Registry
 
+var ErrUnavailable = errors.New("script job is unavailable")
+
 // Replace cancels and drains in-flight tasks before publishing the new profile.
 // Passing an empty list stops the clock and removes all manual entry points.
 func (r *Registry) Replace(defs []Definition) {
@@ -140,6 +144,7 @@ func (r *Registry) Replace(defs []Definition) {
 	r.cancel = cancel
 	r.jobs = make(map[string]*job, len(defs))
 	for _, def := range defs {
+		def.ID = rand.Text()
 		j := &job{definition: def, ctx: ctx}
 		r.list = append(r.list, def.Info)
 		r.jobs[def.Name] = j
@@ -184,12 +189,12 @@ func (r *Registry) List() []Info {
 	return append([]Info{}, r.list...)
 }
 
-func (r *Registry) Run(ctx context.Context, name, input string) (string, error) {
+func (r *Registry) Run(ctx context.Context, name, id, input string) (string, error) {
 	r.mu.RLock()
 	j := r.jobs[name]
 	r.mu.RUnlock()
-	if j == nil {
-		return "", errors.New("script job is unavailable")
+	if j == nil || j.definition.ID != id {
+		return "", ErrUnavailable
 	}
 	return j.run(ctx, "manual", input)
 }

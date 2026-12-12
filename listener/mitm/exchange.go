@@ -46,9 +46,13 @@ func (p *httpProxy) exchange(session *Session) {
 	}
 
 	upgrade := request.ProtoMajor == 1 && isWebsocketUpgrade(request.Header)
+	acceptTrailers := httpguts.HeaderValuesContainsToken(request.Header.Values("Te"), "trailers")
 	removeHopByHopHeaders(request.Header)
 	if upgrade {
 		setWebsocketUpgrade(request.Header)
+	}
+	if acceptTrailers {
+		request.Header.Set("Te", "trailers")
 	}
 	removeExtraHTTPHostPort(request)
 

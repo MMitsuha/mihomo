@@ -1,6 +1,7 @@
 package route
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/netip"
@@ -405,18 +406,27 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 	render.NoContent(w, r)
 }
 
-var configReloadHandler func(io.Reader, int64, bool) (int, error)
+var configReloadHandler func(context.Context, io.Reader, int64, bool) (int, error)
 
 // SetConfigReloadHandler lets an embedded runtime check its available memory
 // before reading a PUT /configs request. Configure it before starting the
 // controller. A nil handler selects the normal executor reload.
-func SetConfigReloadHandler(handler func(body io.Reader, contentLength int64, force bool) (status int, err error)) {
+func SetConfigReloadHandler(handler func(ctx context.Context, body io.Reader, contentLength int64, force bool) (status int, err error)) {
 	configReloadHandler = handler
 }
 
 // DecodeConfigReload resolves a controller request to its inline payload or
 // allowed config file, including the configured default when both are empty.
 func DecodeConfigReload(body io.Reader) (path, payload string, err error) {
+	path, payload, err = ReadConfigReload(body)
+	if err != nil {
+		return "", "", err
+	}
+	return ResolveConfigReload(path, payload)
+}
+
+// ReadConfigReload decodes the request body without accessing runtime state.
+func ReadConfigReload(body io.Reader) (path, payload string, err error) {
 	var req struct {
 		Path    string `json:"path"`
 		Payload string `json:"payload"`
@@ -424,19 +434,24 @@ func DecodeConfigReload(body io.Reader) (path, payload string, err error) {
 	if err := render.DecodeJSON(body, &req); err != nil {
 		return "", "", ErrBadRequest
 	}
-	if req.Payload != "" {
-		return "", req.Payload, nil
+	return req.Path, req.Payload, nil
+}
+
+// ResolveConfigReload checks a decoded request against the current config path.
+func ResolveConfigReload(path, payload string) (string, string, error) {
+	if payload != "" {
+		return "", payload, nil
 	}
-	if req.Path == "" {
+	if path == "" {
 		return C.Path.Config(), "", nil
 	}
-	if !filepath.IsAbs(req.Path) {
+	if !filepath.IsAbs(path) {
 		return "", "", errors.New("path is not a absolute path")
 	}
-	if !C.Path.IsSafePath(req.Path) {
-		return "", "", C.Path.ErrNotSafePath(req.Path)
+	if !C.Path.IsSafePath(path) {
+		return "", "", C.Path.ErrNotSafePath(path)
 	}
-	return req.Path, "", nil
+	return path, "", nil
 }
 
 func updateConfigs(w http.ResponseWriter, r *http.Request) {
@@ -444,13 +459,12 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusBadRequest
 	var err error
 	if configReloadHandler != nil {
-		// The embedded runtime serializes reloads with tunnel shutdown. Bound
-		// how long a slow upload can hold that runtime lock.
+		// Bound the time a controller upload can keep a connection open.
 		controller := http.NewResponseController(w)
 		if controller.SetReadDeadline(time.Now().Add(10*time.Second)) == nil {
 			defer controller.SetReadDeadline(time.Time{}) //nolint:errcheck
 		}
-		status, err = configReloadHandler(r.Body, r.ContentLength, force)
+		status, err = configReloadHandler(r.Context(), r.Body, r.ContentLength, force)
 	} else {
 		err = reloadConfigFromRequest(r.Body, force)
 	}

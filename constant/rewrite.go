@@ -27,7 +27,8 @@ var RewriteTypeMapping = map[string]RewriteType{
 }
 
 const (
-	MitmReject RewriteType = iota
+	MitmUnspecified RewriteType = iota
+	MitmReject
 	MitmReject200
 	MitmRejectImg
 	MitmRejectDict

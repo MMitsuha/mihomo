@@ -198,6 +198,30 @@ func TestCloneToIndependentEntries(t *testing.T) {
 	assert.Equal(t, expiry, expires)
 }
 
+func TestCloneToSmallerCacheKeepsMostRecentEntries(t *testing.T) {
+	source := New[string, string]()
+	for _, e := range entries[:4] {
+		source.Set(e.key, e.value)
+	}
+	source.Get("2")
+
+	dest := New(WithSize[string, string](2))
+	source.CloneTo(dest)
+
+	assert.Len(t, source.cache, 4)
+	assert.Len(t, dest.cache, 2)
+	assert.False(t, dest.Exist("1"))
+	assert.False(t, dest.Exist("3"))
+	assert.True(t, dest.Exist("4"))
+	assert.True(t, dest.Exist("2"))
+
+	dest.Set("5", "five")
+	assert.Len(t, dest.cache, 2)
+	assert.False(t, dest.Exist("4"))
+	assert.True(t, dest.Exist("2"))
+	assert.True(t, dest.Exist("5"))
+}
+
 func BenchmarkDNSMappingFill(b *testing.B) {
 	const size = 4096
 	var ips [size]netip.Addr

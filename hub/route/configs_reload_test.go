@@ -1,6 +1,7 @@
 package route
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +29,7 @@ func (w *reloadResponseRecorder) SetReadDeadline(t time.Time) error {
 func TestConfigReloadHandlerCanRefuseBeforeReadingRequest(t *testing.T) {
 	const invalidJSON = "this must not be decoded before admission"
 	w := &reloadResponseRecorder{ResponseRecorder: httptest.NewRecorder()}
-	SetConfigReloadHandler(func(body io.Reader, length int64, force bool) (int, error) {
+	SetConfigReloadHandler(func(ctx context.Context, body io.Reader, length int64, force bool) (int, error) {
 		if length != int64(len(invalidJSON)) || !force {
 			t.Errorf("length=%d force=%t", length, force)
 		}

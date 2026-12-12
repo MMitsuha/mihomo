@@ -5,11 +5,15 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,18 +35,28 @@ import (
 )
 
 var (
-	uiPath = ""
+	controllerMu sync.Mutex
+	uiPath       string
+	activeUIPath string
+	activeConfig *Config
 
-	httpServer *http.Server
-	tlsServer  *http.Server
-	unixServer *http.Server
-	pipeServer *http.Server
+	httpServer *controllerServer
+	tlsServer  *controllerServer
+	unixServer *controllerServer
+	pipeServer *controllerServer
 
 	embedMode = false
 )
 
 func SetEmbedMode(embed bool) {
 	embedMode = embed
+}
+
+type controllerServer struct {
+	server   *http.Server
+	listener net.Listener
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 type Traffic struct {
@@ -90,16 +104,85 @@ func (c Cors) Apply(r chi.Router) {
 }
 
 func ReCreateServer(cfg *Config) {
-	go start(cfg)
-	go startTLS(cfg)
-	go startUnix(cfg)
+	controllerMu.Lock()
+	defer controllerMu.Unlock()
+	if !reflect.DeepEqual(cfg, activeConfig) || uiPath != activeUIPath {
+		closeServers()
+		current := *cfg
+		current.Cors.AllowOrigins = slices.Clone(cfg.Cors.AllowOrigins)
+		activeConfig, activeUIPath = &current, uiPath
+	}
+	httpServer = ensureServer(httpServer, "", cfg.Addr, cfg.Secret, cfg, listenHTTP)
+	tlsServer = ensureServer(tlsServer, " tls", cfg.TLSAddr, cfg.Secret, cfg, listenTLS)
+	unixServer = ensureServer(unixServer, " unix", cfg.UnixAddr, "", cfg, listenUnix)
 	if inbound.SupportNamedPipe {
-		go startPipe(cfg)
+		pipeServer = ensureServer(pipeServer, " pipe", cfg.PipeAddr, "", cfg, listenPipe)
 	}
 }
 
+// CloseServers stops the REST listeners and forgets the applied configuration.
+func CloseServers() {
+	controllerMu.Lock()
+	defer controllerMu.Unlock()
+	closeServers()
+	activeConfig = nil
+}
+
+func closeServers() {
+	for _, current := range []*controllerServer{httpServer, tlsServer, unixServer, pipeServer} {
+		if current == nil {
+			continue
+		}
+		current.cancel()
+		_ = current.server.Close()
+		// Serve may not have registered its listener yet.
+		_ = current.listener.Close()
+	}
+	httpServer, tlsServer, unixServer, pipeServer = nil, nil, nil, nil
+}
+
+func ensureServer(current *controllerServer, kind, addr, secret string, cfg *Config, listen func(*Config) (net.Listener, error)) *controllerServer {
+	if addr == "" {
+		return nil
+	}
+	if current != nil {
+		select {
+		case <-current.done:
+		default:
+			return current
+		}
+	}
+	l, err := listen(cfg)
+	if err != nil {
+		log.Errorln("External controller%s listen error: %s", kind, err)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	server := &http.Server{
+		Handler:     router(cfg.IsDebug, secret, cfg.DohServer, cfg.Cors),
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	done := make(chan struct{})
+	log.Infoln("RESTful API%s listening at: %s", kind, l.Addr())
+	go func() {
+		err := server.Serve(l)
+		cancel()
+		_ = server.Close()
+		close(done)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Errorln("External controller%s serve error: %s", kind, err)
+		}
+	}()
+	return &controllerServer{server: server, listener: l, cancel: cancel, done: done}
+}
+
 func SetUIPath(path string) {
-	uiPath = C.Path.Resolve(path)
+	controllerMu.Lock()
+	defer controllerMu.Unlock()
+	if path != "" {
+		path = C.Path.Resolve(path)
+	}
+	uiPath = path
 }
 
 func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
@@ -159,172 +242,75 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 	return r
 }
 
-func start(cfg *Config) {
-	// first stop existing server
-	if httpServer != nil {
-		_ = httpServer.Close()
-		httpServer = nil
-	}
-
-	// handle addr
-	if len(cfg.Addr) > 0 {
-		lc := inbound.NewListenConfig()
-		lc.SetRouteMark(cfg.RoutingMark)
-		l, err := lc.Listen(context.Background(), "tcp", cfg.Addr)
-		if err != nil {
-			log.Errorln("External controller listen error: %s", err)
-			return
-		}
-		log.Infoln("RESTful API listening at: %s", l.Addr().String())
-
-		server := &http.Server{
-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
-		}
-		httpServer = server
-		if err = server.Serve(l); err != nil {
-			log.Errorln("External controller serve error: %s", err)
-		}
-	}
+func listenHTTP(cfg *Config) (net.Listener, error) {
+	lc := inbound.NewListenConfig()
+	lc.SetRouteMark(cfg.RoutingMark)
+	return lc.Listen(context.Background(), "tcp", cfg.Addr)
 }
 
-func startTLS(cfg *Config) {
-	// first stop existing server
-	if tlsServer != nil {
-		_ = tlsServer.Close()
-		tlsServer = nil
+func listenTLS(cfg *Config) (net.Listener, error) {
+	certLoader, err := ca.NewTLSKeyPairLoader(cfg.Certificate, cfg.PrivateKey)
+	if err != nil {
+		return nil, err
 	}
 
-	// handle tlsAddr
-	if len(cfg.TLSAddr) > 0 {
-		certLoader, err := ca.NewTLSKeyPairLoader(cfg.Certificate, cfg.PrivateKey)
+	tlsConfig := &tls.Config{Time: ntp.Now}
+	tlsConfig.NextProtos = []string{"h2", "http/1.1"}
+	tlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return certLoader()
+	}
+	tlsConfig.ClientAuth = ca.ClientAuthTypeFromString(cfg.ClientAuthType)
+	if len(cfg.ClientAuthCert) > 0 && tlsConfig.ClientAuth == tls.NoClientCert {
+		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	if tlsConfig.ClientAuth == tls.VerifyClientCertIfGiven || tlsConfig.ClientAuth == tls.RequireAndVerifyClientCert {
+		pool, err := ca.LoadCertificates(cfg.ClientAuthCert)
 		if err != nil {
-			log.Errorln("External controller tls listen error: %s", err)
-			return
+			return nil, err
 		}
-
-		lc := inbound.NewListenConfig()
-		lc.SetRouteMark(cfg.RoutingMark)
-		l, err := lc.Listen(context.Background(), "tcp", cfg.TLSAddr)
-		if err != nil {
-			log.Errorln("External controller tls listen error: %s", err)
-			return
-		}
-
-		log.Infoln("RESTful API tls listening at: %s", l.Addr().String())
-		tlsConfig := &tls.Config{Time: ntp.Now}
-		tlsConfig.NextProtos = []string{"h2", "http/1.1"}
-		tlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			return certLoader()
-		}
-		tlsConfig.ClientAuth = ca.ClientAuthTypeFromString(cfg.ClientAuthType)
-		if len(cfg.ClientAuthCert) > 0 {
-			if tlsConfig.ClientAuth == tls.NoClientCert {
-				tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
-			}
-		}
-		if tlsConfig.ClientAuth == tls.VerifyClientCertIfGiven || tlsConfig.ClientAuth == tls.RequireAndVerifyClientCert {
-			pool, err := ca.LoadCertificates(cfg.ClientAuthCert)
-			if err != nil {
-				log.Errorln("External controller tls listen error: %s", err)
-				return
-			}
-			tlsConfig.ClientCAs = pool
-		}
-
-		if cfg.EchKey != "" {
-			err = ech.LoadECHKey(cfg.EchKey, tlsConfig)
-			if err != nil {
-				log.Errorln("External controller tls serve error: %s", err)
-				return
-			}
-		}
-		server := &http.Server{
-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
-		}
-		tlsServer = server
-		if err = server.Serve(tls.NewListener(l, tlsConfig)); err != nil {
-			log.Errorln("External controller tls serve error: %s", err)
+		tlsConfig.ClientCAs = pool
+	}
+	if cfg.EchKey != "" {
+		if err := ech.LoadECHKey(cfg.EchKey, tlsConfig); err != nil {
+			return nil, err
 		}
 	}
+
+	lc := inbound.NewListenConfig()
+	lc.SetRouteMark(cfg.RoutingMark)
+	l, err := lc.Listen(context.Background(), "tcp", cfg.TLSAddr)
+	if err != nil {
+		return nil, err
+	}
+	return tls.NewListener(l, tlsConfig), nil
 }
 
-func startUnix(cfg *Config) {
-	// first stop existing server
-	if unixServer != nil {
-		_ = unixServer.Close()
-		unixServer = nil
-	}
-
-	// handle addr
-	if len(cfg.UnixAddr) > 0 {
-		addr := C.Path.Resolve(cfg.UnixAddr)
-
-		dir := filepath.Dir(addr)
-		if _, err := os.Stat(dir); os.IsNotExist(err) {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				log.Errorln("External controller unix listen error: %s", err)
-				return
-			}
-		}
-
-		// https://devblogs.microsoft.com/commandline/af_unix-comes-to-windows/
-		//
-		// Note: As mentioned above in the ‘security’ section, when a socket binds a socket to a valid pathname address,
-		// a socket file is created within the filesystem. On Linux, the application is expected to unlink
-		// (see the notes section in the man page for AF_UNIX) before any other socket can be bound to the same address.
-		// The same applies to Windows unix sockets, except that, DeleteFile (or any other file delete API)
-		// should be used to delete the socket file prior to calling bind with the same path.
-		_ = syscall.Unlink(addr)
-
-		lc := inbound.NewListenConfig()
-		lc.SetRouteMark(0) // don't set route mark for unix socket
-		l, err := lc.Listen(context.Background(), "unix", addr)
-		if err != nil {
-			log.Errorln("External controller unix listen error: %s", err)
-			return
-		}
-		_ = os.Chmod(addr, 0o666)
-		log.Infoln("RESTful API unix listening at: %s", l.Addr().String())
-
-		server := &http.Server{
-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
-		}
-		unixServer = server
-		if err = server.Serve(l); err != nil {
-			log.Errorln("External controller unix serve error: %s", err)
+func listenUnix(cfg *Config) (net.Listener, error) {
+	addr := C.Path.Resolve(cfg.UnixAddr)
+	dir := filepath.Dir(addr)
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
 		}
 	}
+
+	// Remove a stale socket pathname before binding.
+	_ = syscall.Unlink(addr)
+	lc := inbound.NewListenConfig()
+	lc.SetRouteMark(0) // don't set route mark for unix socket
+	l, err := lc.Listen(context.Background(), "unix", addr)
+	if err != nil {
+		return nil, err
+	}
+	_ = os.Chmod(addr, 0o666)
+	return l, nil
 }
 
-func startPipe(cfg *Config) {
-	// first stop existing server
-	if pipeServer != nil {
-		_ = pipeServer.Close()
-		pipeServer = nil
+func listenPipe(cfg *Config) (net.Listener, error) {
+	if !strings.HasPrefix(cfg.PipeAddr, `\\.\pipe\`) {
+		return nil, errors.New(`windows namedpipe must start with "\\.\pipe\"`)
 	}
-
-	// handle addr
-	if len(cfg.PipeAddr) > 0 {
-		if !strings.HasPrefix(cfg.PipeAddr, "\\\\.\\pipe\\") { // windows namedpipe must start with "\\.\pipe\"
-			log.Errorln("External controller pipe listen error: windows namedpipe must start with \"\\\\.\\pipe\\\"")
-			return
-		}
-
-		l, err := inbound.ListenNamedPipe(cfg.PipeAddr)
-		if err != nil {
-			log.Errorln("External controller pipe listen error: %s", err)
-			return
-		}
-		log.Infoln("RESTful API pipe listening at: %s", l.Addr().String())
-
-		server := &http.Server{
-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
-		}
-		pipeServer = server
-		if err = server.Serve(l); err != nil {
-			log.Errorln("External controller pipe serve error: %s", err)
-		}
-	}
+	return inbound.ListenNamedPipe(cfg.PipeAddr)
 }
 
 func safeEqual(a, b string) bool {

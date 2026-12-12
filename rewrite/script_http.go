@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -18,13 +19,13 @@ import (
 	"golang.org/x/net/http/httpguts"
 )
 
-// The packet tunnel has a bounded memory budget for all concurrent HTTP
-// streams. A slot reserves a VM and its body buffers together before wire data
-// is read, so the cost stays predictable: three concurrent scripts can use up
-// to three 16 MiB heaps plus their body buffers.
-const scriptSlotCount = 3
+const (
+	scriptSlotCount     = 3
+	scriptBodySlotCount = 4
+)
 
 var scriptSlot = make(chan struct{}, scriptSlotCount)
+var scriptBodySlot = make(chan struct{}, scriptBodySlotCount)
 
 func reserveScriptSlot(ctx context.Context) bool {
 	if ctx.Err() != nil {
@@ -43,6 +44,50 @@ func reserveScriptSlot(ctx context.Context) bool {
 }
 
 func releaseScriptSlot() { <-scriptSlot }
+
+func reserveScriptBodySlot() bool {
+	select {
+	case scriptBodySlot <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// Retain the buffer slot until forwarding consumes or closes the body.
+// An oversized message can still retain a buffered prefix while it streams.
+type scriptBufferedBody struct {
+	mu       sync.Mutex
+	body     io.ReadCloser
+	close    sync.Once
+	closeErr error
+}
+
+func (b *scriptBufferedBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	body := b.body
+	b.mu.Unlock()
+	if body == nil {
+		return 0, io.EOF
+	}
+	n, err := body.Read(p)
+	if err == io.EOF {
+		_ = b.Close()
+	}
+	return n, err
+}
+
+func (b *scriptBufferedBody) Close() error {
+	b.close.Do(func() {
+		b.mu.Lock()
+		body := b.body
+		b.body = nil
+		b.mu.Unlock()
+		b.closeErr = body.Close()
+		<-scriptBodySlot
+	})
+	return b.closeErr
+}
 
 // Keep framing, routing and connection control in the transport's hands.
 // The VM sees the original values, but cannot add, change or remove them.
@@ -149,7 +194,10 @@ func binaryScriptContentType(contentType string) bool {
 	return strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+protobuf")
 }
 
-func scriptBody(body *io.ReadCloser, length int64, h http.Header, event scriptLog) ([]byte, bool, error) {
+func scriptBody(ctx context.Context, body *io.ReadCloser, length int64, h http.Header, event scriptLog) ([]byte, bool, error) {
+	if ctx.Err() != nil {
+		return nil, false, nil
+	}
 	contentType := h.Get("Content-Type")
 	binary := event.action == C.MitmResponseJSBinary || event.action == C.MitmRequestJSBinary
 	if binary && !binaryScriptContentType(contentType) {
@@ -173,11 +221,17 @@ func scriptBody(body *io.ReadCloser, length int64, h http.Header, event scriptLo
 		event.write(log.Debugln, "skipped: unsupported body type, encoding or size")
 		return nil, false, nil
 	}
+	if !reserveScriptBodySlot() {
+		event.write(log.Debugln, "skipped: body buffer slot unavailable")
+		return nil, false, nil
+	}
 	data, ok, err := snapshotRewriteBody(body, length, encoding)
 	if err != nil {
+		<-scriptBodySlot
 		event.write(log.Warnln, "failed to read body")
 		return nil, false, err
 	}
+	*body = &scriptBufferedBody{body: *body}
 	if !ok || (!binary && !utf8.Valid(data)) {
 		event.write(log.Debugln, "skipped: oversized or undecodable body")
 		return nil, false, nil
@@ -206,14 +260,28 @@ func scriptURL(original *url.URL, raw string) (*url.URL, bool) {
 	return u, true
 }
 
-func replaceScriptBody(data []byte, h http.Header) (io.ReadCloser, int64) {
+func replaceScriptBody(body *io.ReadCloser, data []byte, h http.Header) (int64, bool) {
 	size := int64(len(data))
+	buffered, hasBuffer := (*body).(*scriptBufferedBody)
+	if size == 0 {
+		if hasBuffer {
+			_ = buffered.Close()
+		}
+		*body = http.NoBody
+	} else {
+		replacement := io.NopCloser(bytes.NewReader(data))
+		if hasBuffer {
+			// The completed snapshot already closed the source stream.
+			buffered.body = replacement
+		} else if reserveScriptBodySlot() {
+			*body = &scriptBufferedBody{body: replacement}
+		} else {
+			return 0, false
+		}
+	}
 	h.Del("Content-Encoding")
 	h.Set("Content-Length", strconv.FormatInt(size, 10))
-	if size == 0 {
-		return http.NoBody, 0
-	}
-	return io.NopCloser(bytes.NewReader(data)), size
+	return size, true
 }
 
 func rewriteScriptRequest(req *http.Request, p *scriptProgram, capture *ruleCapture) (string, error) {
@@ -226,18 +294,18 @@ func rewriteScriptRequest(req *http.Request, p *scriptProgram, capture *ruleCapt
 		event.write(log.Debugln, "skipped: unsupported request")
 		return outcomeSkipped, nil
 	}
-	if !reserveScriptSlot(req.Context()) {
-		event.write(log.Debugln, "skipped: execution slot unavailable")
-		return outcomeSkipped, nil
-	}
-	defer releaseScriptSlot()
-	body, ok, err := scriptBody(&req.Body, req.ContentLength, req.Header, event)
+	body, ok, err := scriptBody(req.Context(), &req.Body, req.ContentLength, req.Header, event)
 	if !ok {
 		if err != nil {
 			return outcomeFailed, err
 		}
 		return outcomeSkipped, nil
 	}
+	if !reserveScriptSlot(req.Context()) {
+		event.write(log.Debugln, "skipped: execution slot unavailable")
+		return outcomeSkipped, nil
+	}
+	defer releaseScriptSlot()
 	afterBody := body
 	if capture != nil {
 		defer func() { capture.body(body, afterBody) }()
@@ -260,8 +328,13 @@ func rewriteScriptRequest(req *http.Request, p *scriptProgram, capture *ruleCapt
 			event.write(log.Warnln, "rejected: cannot replace body with trailers")
 			return outcomeFailed, nil
 		}
+		size, ok := replaceScriptBody(&req.Body, out.BodyBytes, out.Headers)
+		if !ok {
+			event.write(log.Debugln, "skipped: body buffer slot unavailable")
+			return outcomeSkipped, nil
+		}
 		afterBody = out.BodyBytes
-		req.Body, req.ContentLength = replaceScriptBody(afterBody, out.Headers)
+		req.ContentLength = size
 		if req.GetBody != nil {
 			replacement := out.BodyBytes
 			req.GetBody = func() (io.ReadCloser, error) {
@@ -289,18 +362,18 @@ func rewriteScriptResponse(req *http.Request, res *http.Response, p *scriptProgr
 		event.write(log.Debugln, "skipped: unsupported response")
 		return outcomeSkipped, nil
 	}
-	if !reserveScriptSlot(req.Context()) {
-		event.write(log.Debugln, "skipped: execution slot unavailable")
-		return outcomeSkipped, nil
-	}
-	defer releaseScriptSlot()
-	body, ok, err := scriptBody(&res.Body, res.ContentLength, res.Header, event)
+	body, ok, err := scriptBody(req.Context(), &res.Body, res.ContentLength, res.Header, event)
 	if !ok {
 		if err != nil {
 			return outcomeFailed, err
 		}
 		return outcomeSkipped, nil
 	}
+	if !reserveScriptSlot(req.Context()) {
+		event.write(log.Debugln, "skipped: execution slot unavailable")
+		return outcomeSkipped, nil
+	}
+	defer releaseScriptSlot()
 	originalURL := req.URL.String()
 	afterBody := body
 	if capture != nil {
@@ -336,7 +409,12 @@ func rewriteScriptResponse(req *http.Request, res *http.Response, p *scriptProgr
 			event.write(log.Warnln, "rejected: cannot replace body with trailers")
 			return outcomeFailed, nil
 		}
-		res.Body, res.ContentLength = replaceScriptBody(replacement, out.Headers)
+		size, ok := replaceScriptBody(&res.Body, replacement, out.Headers)
+		if !ok {
+			event.write(log.Debugln, "skipped: body buffer slot unavailable")
+			return outcomeSkipped, nil
+		}
+		res.ContentLength = size
 		res.TransferEncoding = nil
 	}
 	h := http.Header(out.Headers)

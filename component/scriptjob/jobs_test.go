@@ -43,11 +43,16 @@ func TestManualJobsAndSystemTimeZone(t *testing.T) {
 	var r Registry
 	r.Replace(defs)
 	defer r.Replace(nil)
-	if !slices.Equal(r.List(), []Info{{Name: "A"}, {Name: "B", Cron: "0 9 * * *"}}) {
-		t.Fatal(r.List())
+	jobs := r.List()
+	if len(jobs) != 2 || jobs[0].Name != "A" || jobs[1].Name != "B" || jobs[1].Cron != "0 9 * * *" ||
+		jobs[0].ID == "" || jobs[1].ID == "" || jobs[0].ID == jobs[1].ID {
+		t.Fatal(jobs)
 	}
-	if result, err := r.Run(t.Context(), "B", "你好"); err != nil || result != "manual/你好" {
+	if result, err := r.Run(t.Context(), "B", jobs[1].ID, "你好"); err != nil || result != "manual/你好" {
 		t.Fatalf("manual result %q, %v", result, err)
+	}
+	if _, err := r.Run(t.Context(), "B", jobs[0].ID, ""); err == nil {
+		t.Fatal("another job's identity was accepted")
 	}
 	for _, offset := range []int{8, -4} {
 		r.SetLocation(time.FixedZone("device", offset*3600))
@@ -55,10 +60,13 @@ func TestManualJobsAndSystemTimeZone(t *testing.T) {
 		if len(entries) != 1 || entries[0].Next.UTC().Hour() != 9-offset {
 			t.Fatalf("next run in zone %+d: %v", offset, entries)
 		}
+		if !slices.Equal(r.List(), jobs) {
+			t.Fatal("changing the scheduler time zone changed job identities")
+		}
 	}
 	old := r.jobs["B"]
 	r.Replace(defs[:1])
-	if _, err := r.Run(t.Context(), "B", ""); err == nil {
+	if _, err := r.Run(t.Context(), "B", jobs[1].ID, ""); err == nil {
 		t.Fatal("removed job was available after reload")
 	}
 	if _, err := old.run(t.Context(), "manual", ""); err != context.Canceled {
@@ -101,7 +109,7 @@ func TestCronRunCancelledDuringReload(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("scheduled job did not run")
 	}
-	if _, err := r.Run(t.Context(), "job", ""); err == nil || !strings.Contains(err.Error(), "already running") {
+	if _, err := r.Run(t.Context(), "job", r.List()[0].ID, ""); err == nil || !strings.Contains(err.Error(), "already running") {
 		t.Fatalf("overlap result: %v", err)
 	}
 	r.Replace(nil)

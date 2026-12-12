@@ -20,7 +20,7 @@ type RawMitmRule struct {
 	Description  string        `yaml:"description,omitempty" json:"description,omitempty"`
 	Script       string        `yaml:"script,omitempty" json:"script,omitempty"`
 	Url          string        `yaml:"url" json:"url"`
-	Action       C.RewriteType `yaml:"action" json:"action"`
+	Action       C.RewriteType `yaml:"action,omitempty" json:"action,omitempty"`
 	Old          *string       `yaml:"old" json:"old"`
 	New          string        `yaml:"new" json:"new"`
 }

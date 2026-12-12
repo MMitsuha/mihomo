@@ -1,13 +1,57 @@
 package config
 
 import (
+	"bufio"
+	"io"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/metacubex/http"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/listener/mitm"
 	"github.com/metacubex/mihomo/rewrite"
 	"golang.org/x/exp/slices"
 )
+
+func TestParseMitmRequiresActionOnActiveRule(t *testing.T) {
+	const profile = "mitm:\n  enable: true\n  rules:\n    - {url: other, enabled: false}\n    - {url: 'a.example'%s}\n"
+	for _, field := range []string{"", ", action: null"} {
+		raw, err := UnmarshalRawConfig([]byte(strings.Replace(profile, "%s", field, 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseMitm(raw.Mitm, nil); err == nil || !strings.Contains(err.Error(), "mitm.rules[1].action") {
+			t.Fatalf("active rule with %q: expected indexed action error, got %v", field, err)
+		}
+	}
+	raw, err := UnmarshalRawConfig([]byte(strings.Replace(profile, "%s", ", action: reject", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseMitm(raw.Mitm, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	go mitm.HandleConn(server, &C.Metadata{}, nil, &mitm.Option{Handler: rewrite.NewHandler(cfg.Rules)})
+	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("explicit reject = %s, want HTTP 404", resp.Status)
+	}
+}
 
 func TestParseMitmRuleErrorField(t *testing.T) {
 	bad := "["

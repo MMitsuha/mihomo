@@ -1,8 +1,10 @@
 package mitm
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -20,8 +22,19 @@ func (p *httpProxy) serveHTTP1(conn *N.BufferedConn) {
 		if err != nil {
 			return
 		}
-		session := p.session(req)
-		reuse, err := p.handleHTTP1(conn, session)
+		ctx, cancel := context.WithCancel(req.Context())
+		session := p.session(req.WithContext(ctx))
+		watch := &http1DisconnectWatch{conn: conn, cancel: cancel}
+		if req.Method != http.MethodConnect {
+			if body, ok := session.inboundBody.(*inboundBody); ok {
+				body.readDone = watch.start
+			} else {
+				watch.start(io.EOF)
+			}
+		}
+		reuse, err := p.handleHTTP1(conn, session, watch)
+		watch.stop()
+		cancel()
 		if err != nil {
 			p.handler.HandleError(session, err)
 		}
@@ -36,7 +49,55 @@ func (p *httpProxy) serveHTTP1(conn *N.BufferedConn) {
 	}
 }
 
-func (p *httpProxy) handleHTTP1(conn *N.BufferedConn, session *Session) (bool, error) {
+type http1DisconnectWatch struct {
+	conn          *N.BufferedConn
+	cancel        context.CancelFunc
+	mu            sync.Mutex
+	done          chan struct{}
+	stopRequested bool
+}
+
+func (w *http1DisconnectWatch) start(bodyErr error) {
+	if bodyErr != io.EOF {
+		w.cancel()
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopRequested || w.done != nil {
+		return
+	}
+	w.done = make(chan struct{})
+	// Only the watcher reads once the HTTP body reaches EOF. Peek preserves
+	// pipelined requests and any frames sent with a WebSocket upgrade.
+	go func(done chan struct{}) {
+		defer close(done)
+		if _, err := w.conn.Reader().Peek(1); err != nil && !os.IsTimeout(err) {
+			w.cancel()
+		}
+	}(w.done)
+}
+
+func (w *http1DisconnectWatch) stop() {
+	w.mu.Lock()
+	w.stopRequested = true
+	done := w.done
+	w.mu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	default:
+		if err := w.conn.SetReadDeadline(time.Now()); err != nil {
+			_ = w.conn.Close()
+		}
+		<-done
+		_ = w.conn.SetReadDeadline(time.Time{})
+	}
+}
+
+func (p *httpProxy) handleHTTP1(conn *N.BufferedConn, session *Session, watch *http1DisconnectWatch) (bool, error) {
 	req := session.request
 	if req.Method == http.MethodConnect {
 		_, err := fmt.Fprintf(conn, "HTTP/%d.%d 200 Connection established\r\n\r\n", req.ProtoMajor, req.ProtoMinor)
@@ -53,6 +114,7 @@ func (p *httpProxy) handleHTTP1(conn *N.BufferedConn, session *Session) (bool, e
 	res := session.response
 	if res.StatusCode == http.StatusSwitchingProtocols {
 		if upstream, ok := res.Body.(io.ReadWriteCloser); ok && isWebsocketUpgrade(session.request.Header) && isWebsocketUpgrade(res.Header) {
+			watch.stop()
 			return false, relayWebsocket(conn, res, upstream)
 		}
 		if res.Body != nil {

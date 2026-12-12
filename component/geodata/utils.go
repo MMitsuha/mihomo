@@ -3,6 +3,7 @@ package geodata
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/geodata/router"
@@ -12,9 +13,9 @@ import (
 )
 
 var (
-	geoMode        bool
-	geoLoaderName  = "memconservative"
-	geoSiteMatcher = "succinct"
+	geoMode           bool
+	geoLoaderName     = "memconservative"
+	geoSiteMatcherMPH atomic.Bool
 )
 
 //  geoLoaderName = "standard"
@@ -28,7 +29,10 @@ func LoaderName() string {
 }
 
 func SiteMatcherName() string {
-	return geoSiteMatcher
+	if geoSiteMatcherMPH.Load() {
+		return "mph"
+	}
+	return "succinct"
 }
 
 func SetGeodataMode(newGeodataMode bool) {
@@ -43,12 +47,7 @@ func SetLoader(newLoader string) {
 }
 
 func SetSiteMatcher(newMatcher string) {
-	switch newMatcher {
-	case "mph", "hybrid":
-		geoSiteMatcher = "mph"
-	default:
-		geoSiteMatcher = "succinct"
-	}
+	geoSiteMatcherMPH.Store(newMatcher == "mph" || newMatcher == "hybrid")
 }
 
 func Verify(name string) error {
@@ -71,15 +70,20 @@ var loadGeoSiteMatcherListSF = singleflight.Group[[]*router.Domain]{StoreResult:
 var loadGeoSiteMatcherSF = singleflight.Group[router.DomainMatcher]{StoreResult: true}
 
 func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
-	return loadGeoSiteMatcher(countryCode, false)
+	return LoadGeoSiteMatcherWithImplementation(countryCode, SiteMatcherName())
+}
+
+// LoadGeoSiteMatcherWithImplementation uses the matcher selected when a rule was prepared.
+func LoadGeoSiteMatcherWithImplementation(countryCode, implementation string) (router.DomainMatcher, error) {
+	return loadGeoSiteMatcher(countryCode, implementation, false)
 }
 
 // PrepareGeoSiteMatcher records a rule's dependency during configuration load.
 func PrepareGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
-	return loadGeoSiteMatcher(countryCode, true)
+	return loadGeoSiteMatcher(countryCode, SiteMatcherName(), true)
 }
 
-func loadGeoSiteMatcher(countryCode string, forRule bool) (router.DomainMatcher, error) {
+func loadGeoSiteMatcher(countryCode, implementation string, forRule bool) (router.DomainMatcher, error) {
 	if countryCode == "" {
 		return nil, fmt.Errorf("country code could not be empty")
 	}
@@ -107,18 +111,19 @@ func loadGeoSiteMatcher(countryCode string, forRule bool) (router.DomainMatcher,
 	if !attrs.IsEmpty() {
 		matcherName += "@" + attrs.String()
 	}
+	cacheKey := implementation + "/" + matcherName
 	if forRule {
-		loadGeoSiteMatcherSF.Keep(matcherName)
+		loadGeoSiteMatcherSF.Keep(cacheKey)
 		if !features.WithLowMemory {
 			loadGeoSiteMatcherListSF.Keep(listName)
 		}
 	}
-	matcher, err, shared := loadGeoSiteMatcherSF.Do(matcherName, func() (router.DomainMatcher, error) {
+	matcher, err, shared := loadGeoSiteMatcherSF.Do(cacheKey, func() (router.DomainMatcher, error) {
 		log.Infoln("Load GeoSite rule: %s", matcherName)
 		if attrs.IsEmpty() && len(parts) > 1 {
 			log.Warnln("empty attribute list: %s", countryCode)
 		}
-		if features.WithLowMemory && geoSiteMatcher == "succinct" {
+		if features.WithLowMemory && implementation == "succinct" {
 			impl, err := getGeoDataLoaderImplementation(geoLoaderName)
 			if err != nil {
 				return nil, err
@@ -177,7 +182,7 @@ func loadGeoSiteMatcher(countryCode string, forRule bool) (router.DomainMatcher,
 		matcher, err := router.NewDomainMatcher(domains)
 		mph：minimal perfect hash algorithm
 		*/
-		if geoSiteMatcher == "mph" {
+		if implementation == "mph" {
 			return router.NewMphMatcherGroup(domains)
 		} else {
 			return router.NewSuccinctMatcherGroup(domains)
@@ -185,7 +190,7 @@ func loadGeoSiteMatcher(countryCode string, forRule bool) (router.DomainMatcher,
 	})
 	if err != nil {
 		if !shared {
-			loadGeoSiteMatcherSF.Forget(matcherName) // don't store the error result
+			loadGeoSiteMatcherSF.Forget(cacheKey) // don't store the error result
 		}
 		return nil, err
 	}

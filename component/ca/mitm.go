@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/common/lru"
 	"github.com/metacubex/mihomo/ntp"
 
 	"github.com/metacubex/tls"
@@ -24,14 +25,16 @@ import (
 
 var currentMitmSerialNumber = time.Now().Unix()
 
+const mitmCertCacheCapacity = 256
+
 type MitmAuthority struct {
 	ca           *x509.Certificate
 	caPrivateKey *rsa.PrivateKey
 	privateKey   *rsa.PrivateKey
 	keyID        []byte
 
-	mutex        sync.RWMutex
-	certs        map[string]*tls.Certificate
+	signMu       sync.Mutex
+	certs        *lru.LruCache[string, *tls.Certificate]
 	validity     time.Duration
 	organization string
 }
@@ -56,7 +59,7 @@ func NewMitmAuthority(ca *x509.Certificate, caPrivateKey *rsa.PrivateKey) (*Mitm
 		caPrivateKey: caPrivateKey,
 		privateKey:   privateKey,
 		keyID:        h.Sum(nil),
-		certs:        map[string]*tls.Certificate{},
+		certs:        lru.New(lru.WithSize[string, *tls.Certificate](mitmCertCacheCapacity)),
 		validity:     2 * 365 * 24 * time.Hour,
 		organization: "Mihomo ManInTheMiddle Proxy Services",
 	}, nil
@@ -86,16 +89,13 @@ func (a *MitmAuthority) GetOrCreateCert(hostname string) (*tls.Certificate, erro
 		return nil, errors.New("empty certificate host")
 	}
 
-	a.mutex.RLock()
-	tlsCertificate, ok := a.certs[hostname]
-	a.mutex.RUnlock()
-	if ok {
+	if tlsCertificate, ok := a.certs.Get(hostname); ok {
 		return tlsCertificate, nil
 	}
 
-	a.mutex.Lock()
-	defer a.mutex.Unlock()
-	if tlsCertificate, ok = a.certs[hostname]; ok {
+	a.signMu.Lock()
+	defer a.signMu.Unlock()
+	if tlsCertificate, ok := a.certs.Get(hostname); ok {
 		return tlsCertificate, nil
 	}
 
@@ -139,12 +139,12 @@ func (a *MitmAuthority) GetOrCreateCert(hostname string) (*tls.Certificate, erro
 		return nil, err
 	}
 
-	tlsCertificate = &tls.Certificate{
+	tlsCertificate := &tls.Certificate{
 		Certificate: [][]byte{raw, a.ca.Raw},
 		PrivateKey:  a.privateKey,
 		Leaf:        x509c,
 	}
-	a.certs[hostname] = tlsCertificate
+	a.certs.Set(hostname, tlsCertificate)
 	return tlsCertificate, nil
 }
 

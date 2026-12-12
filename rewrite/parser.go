@@ -36,6 +36,9 @@ func ParseRewriteRules(lines []RawMitmRule) (*RewriteRules, error) {
 }
 
 func ParseRewrite(line RawMitmRule) (C.Rewrite, error) {
+	if line.Action == C.MitmUnspecified {
+		return nil, fmt.Errorf("action: required")
+	}
 	urlRegx, err := CompileRulePattern(strings.TrimSpace(line.Url))
 	if err != nil {
 		return nil, fmt.Errorf("url: %w", err)

@@ -190,7 +190,7 @@ func (c *LruCache[K, V]) setWithExpire(key K, value V, expires time.Time) {
 	c.maybeDeleteOldest()
 }
 
-// CloneTo clone and overwrite elements to another LruCache
+// CloneTo overwrites another cache with the most recent entries that fit.
 func (c *LruCache[K, V]) CloneTo(n *LruCache[K, V]) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -198,12 +198,18 @@ func (c *LruCache[K, V]) CloneTo(n *LruCache[K, V]) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
+	size := c.lru.Len()
+	if n.maxSize > 0 {
+		size = min(size, n.maxSize)
+	}
 	n.lru = list.New[entry[K, V]]()
-	n.cache = make(map[K]*list.Element[entry[K, V]], c.lru.Len())
+	n.cache = make(map[K]*list.Element[entry[K, V]], size)
 
-	for e := c.lru.Front(); e != nil; e = e.Next() {
+	e := c.lru.Back()
+	for range size {
 		elm := e.Value
-		n.cache[elm.key] = n.lru.PushBack(elm)
+		n.cache[elm.key] = n.lru.PushFront(elm)
+		e = e.Prev()
 	}
 }
 

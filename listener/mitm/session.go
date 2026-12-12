@@ -47,8 +47,17 @@ func (s *Session) NewErrorResponse(err error) *http.Response {
 // request body. Keep the original closer even if a handler replaces req.Body.
 type inboundBody struct {
 	io.ReadCloser
-	once sync.Once
-	err  error
+	readDone func(error)
+	once     sync.Once
+	err      error
+}
+
+func (b *inboundBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && b.readDone != nil {
+		b.readDone(err)
+	}
+	return n, err
 }
 
 func (b *inboundBody) Close() error {
