@@ -61,7 +61,7 @@ var (
 	udpInOnce sync.Once
 
 	// Outbound Rule
-	mode = Rule
+	mode = atomic.NewInt32Enum(Rule)
 
 	// default timeout for UDP session
 	udpTimeout = 60 * time.Second
@@ -266,12 +266,12 @@ func UpdateSniffer(dispatcher *sniffer.Dispatcher) {
 
 // Mode return current mode
 func Mode() TunnelMode {
-	return mode
+	return mode.Load()
 }
 
 // SetMode change the mode of tunnel
 func SetMode(m TunnelMode) {
-	mode = m
+	mode.Store(m)
 }
 
 func FindProcessMode() process.FindProcessMode {
@@ -339,6 +339,15 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 			err = fmt.Errorf("proxy %s not found", metadata.SpecialProxy)
 		}
 		return
+	}
+	if metadata.NetWork == C.UDP && metadata.DstPort == 443 && metadata.Type != C.INNER && metadata.Type != C.MITM {
+		configMux.RLock()
+		cfg, reject := mitmConfig, proxies["REJECT"]
+		configMux.RUnlock()
+		if reject != nil && shouldFallbackQUIC(cfg, metadata.RuleHost()) {
+			log.Debugln("[MITM] QUIC fallback for %s", metadata.RuleHost())
+			return reject, nil, nil
+		}
 	}
 	var (
 		resolved             bool
@@ -415,7 +424,7 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		helper.FindProcess = nil
 	}
 
-	switch mode {
+	switch Mode() {
 	case Direct:
 		proxy = proxies["DIRECT"]
 	case Global:
@@ -425,6 +434,22 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		proxy, rule, err = match(metadata, helper)
 	}
 	return
+}
+
+// A port-only MITM configuration never opts the entire device out of QUIC.
+func shouldFallbackQUIC(cfg *C.MitmConfig, host string) bool {
+	if cfg == nil || host == "" {
+		return false
+	}
+	if len(cfg.Layers) > 0 {
+		for _, layer := range cfg.Layers {
+			if shouldFallbackQUIC(layer, host) {
+				return true
+			}
+		}
+		return false
+	}
+	return cfg.AutoQUICFallback && cfg.ShouldHandle(443) && len(cfg.DomainMatchers) != 0 && cfg.ShouldHandleDomain(host)
 }
 
 // processUDP starts a loop to handle udp packet
@@ -685,6 +710,7 @@ const (
 type mitmPrefilterResult struct {
 	host         string
 	encryptedSNI bool
+	plainHTTP    bool
 }
 
 func getMitmConfig(conn *N.BufferedConn, metadata *C.Metadata) (*C.MitmConfig, mitmDecision) {
@@ -697,6 +723,9 @@ func getMitmConfig(conn *N.BufferedConn, metadata *C.Metadata) (*C.MitmConfig, m
 	configMux.RUnlock()
 	if cfg == nil || !cfg.ShouldHandle(metadata.DstPort) {
 		return nil, mitmDecisionSkip
+	}
+	if len(cfg.Layers) != 0 {
+		return selectMitmLayers(cfg.Layers, metadata, sniffMitmPrefilterHost(conn))
 	}
 	if !cfg.HasDomainFilter() {
 		return cfg, mitmDecisionHandle
@@ -746,7 +775,7 @@ func sniffMitmPrefilterHost(conn *N.BufferedConn) mitmPrefilterResult {
 			var host *string
 			host, err = sniffer.SniffHTTP(data)
 			if err == nil {
-				return mitmPrefilterResult{host: *host}
+				return mitmPrefilterResult{host: *host, plainHTTP: true}
 			}
 		}
 		length, ok := sniffer.NeedMoreDataLength(err)
@@ -766,6 +795,7 @@ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err
 }
 
 func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
+	mode := Mode()
 	switch {
 	case metadata.SpecialProxy != "":
 		log.Infoln("[%s] %s --> %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())

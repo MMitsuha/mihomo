@@ -14,6 +14,9 @@ var RewriteTypeMapping = map[string]RewriteType{
 	MitmRejectImg.String():        MitmRejectImg,
 	MitmRejectDict.String():       MitmRejectDict,
 	MitmRejectArray.String():      MitmRejectArray,
+	MitmRejectTinyGIF.String():    MitmRejectTinyGIF,
+	MitmRejectDrop.String():       MitmRejectDrop,
+	MitmRejectNoDrop.String():     MitmRejectNoDrop,
 	Mitm302.String():              Mitm302,
 	Mitm307.String():              Mitm307,
 	MitmRequestHeader.String():    MitmRequestHeader,
@@ -24,6 +27,10 @@ var RewriteTypeMapping = map[string]RewriteType{
 	MitmResponseJS.String():       MitmResponseJS,
 	MitmResponseJSBinary.String(): MitmResponseJSBinary,
 	MitmRequestJSBinary.String():  MitmRequestJSBinary,
+	MitmLocalResponse.String():    MitmLocalResponse,
+	MitmTransparent.String():      MitmTransparent,
+	MitmRequestJSON.String():      MitmRequestJSON,
+	MitmResponseJSON.String():     MitmResponseJSON,
 }
 
 const (
@@ -47,6 +54,13 @@ const (
 	MitmResponseJS
 	MitmResponseJSBinary
 	MitmRequestJSBinary
+	MitmLocalResponse
+	MitmTransparent
+	MitmRequestJSON
+	MitmResponseJSON
+	MitmRejectTinyGIF
+	MitmRejectDrop
+	MitmRejectNoDrop
 )
 
 type RewriteType int
@@ -97,6 +111,12 @@ func (rt RewriteType) String() string {
 		return "reject-dict"
 	case MitmRejectArray:
 		return "reject-array"
+	case MitmRejectTinyGIF:
+		return "reject-tinygif"
+	case MitmRejectDrop:
+		return "reject-drop"
+	case MitmRejectNoDrop:
+		return "reject-no-drop"
 	case Mitm302:
 		return "302"
 	case Mitm307:
@@ -115,6 +135,14 @@ func (rt RewriteType) String() string {
 		return "response-js"
 	case MitmRequestJSBinary:
 		return "request-js-binary"
+	case MitmLocalResponse:
+		return "local-response"
+	case MitmTransparent:
+		return "transparent"
+	case MitmRequestJSON:
+		return "request-json"
+	case MitmResponseJSON:
+		return "response-json"
 	case MitmResponseJSBinary:
 		return "response-js-binary"
 	default:
@@ -199,12 +227,17 @@ func (p MitmEncryptedSNIPolicy) String() string {
 }
 
 type MitmConfig struct {
-	Enable             bool                   `json:"enable"`
-	Domain             []string               `json:"domain,omitempty"`
-	Ports              []uint16               `json:"ports"`
-	Rules              RewriteRule            `json:"-"`
-	DomainMatchers     []DomainMatcher        `json:"-"`
-	EncryptedSNIPolicy MitmEncryptedSNIPolicy `json:"encrypted-sni-policy"`
+	HTTPOnly              bool                   `json:"-"`
+	Layers                []*MitmConfig          `json:"-"`
+	Enable                bool                   `json:"enable"`
+	Domain                []string               `json:"domain,omitempty"`
+	ExcludeDomain         []string               `json:"exclude-domain,omitempty"`
+	AutoQUICFallback      bool                   `json:"auto-quic-fallback,omitempty"`
+	ExcludeDomainMatchers []DomainMatcher        `json:"-"`
+	Ports                 []uint16               `json:"ports"`
+	Rules                 RewriteRule            `json:"-"`
+	DomainMatchers        []DomainMatcher        `json:"-"`
+	EncryptedSNIPolicy    MitmEncryptedSNIPolicy `json:"encrypted-sni-policy"`
 }
 
 func (m *MitmConfig) ShouldHandle(port uint16) bool {
@@ -220,7 +253,7 @@ func (m *MitmConfig) ShouldHandle(port uint16) bool {
 }
 
 func (m *MitmConfig) HasDomainFilter() bool {
-	return m != nil && len(m.DomainMatchers) > 0
+	return m != nil && (len(m.DomainMatchers) > 0 || len(m.ExcludeDomainMatchers) > 0)
 }
 
 func (m *MitmConfig) ShouldHandleDomain(host string) bool {
@@ -236,10 +269,15 @@ func (m *MitmConfig) ShouldHandleDomain(host string) bool {
 		return false
 	}
 
+	for _, matcher := range m.ExcludeDomainMatchers {
+		if matcher.MatchDomain(host) {
+			return false
+		}
+	}
 	for _, matcher := range m.DomainMatchers {
 		if matcher.MatchDomain(host) {
 			return true
 		}
 	}
-	return false
+	return len(m.DomainMatchers) == 0
 }

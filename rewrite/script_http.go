@@ -156,6 +156,11 @@ func runMessageScript(ctx context.Context, p *scriptProgram, input scriptMessage
 		event.write(log.Warnln, "rejected: invalid result headers")
 		return scriptMessage{}, outcomeFailed
 	}
+	// A synthetic response has its own headers, never the request's transport
+	// metadata. localReply checks response status and framing before dispatch.
+	if result.LocalReply {
+		return result, outcomeApplied
+	}
 	for _, key := range scriptTransportHeaders {
 		before, had := headers[key]
 		after, has := result.Headers[key]
@@ -211,13 +216,13 @@ func scriptBody(ctx context.Context, body *io.ReadCloser, length int64, h http.H
 	var eligible bool
 	switch event.action {
 	case C.MitmRequestJS:
-		eligible = CanRewriteBody(length, contentType) && (encoding == "" || encoding == "identity")
+		eligible = CanRewriteBody(length, contentType)
 	case C.MitmResponseJS:
 		eligible = CanRewriteResponseBody(length, contentType)
 	case C.MitmRequestJSBinary, C.MitmResponseJSBinary:
 		eligible = length <= maxRewriteBodySize
 	}
-	if !eligible || (encoding != "" && encoding != "identity" && encoding != "gzip") {
+	if !eligible || !supportedContentEncoding(encoding) {
 		event.write(log.Debugln, "skipped: unsupported body type, encoding or size")
 		return nil, false, nil
 	}
@@ -285,6 +290,11 @@ func replaceScriptBody(body *io.ReadCloser, data []byte, h http.Header) (int64, 
 }
 
 func rewriteScriptRequest(req *http.Request, p *scriptProgram, capture *ruleCapture) (string, error) {
+	outcome, _, err := rewriteScriptRequestWithReply(req, p, capture)
+	return outcome, err
+}
+
+func rewriteScriptRequestWithReply(req *http.Request, p *scriptProgram, capture *ruleCapture) (string, *http.Response, error) {
 	action := C.MitmRequestJS
 	if p.binary {
 		action = C.MitmRequestJSBinary
@@ -292,18 +302,18 @@ func rewriteScriptRequest(req *http.Request, p *scriptProgram, capture *ruleCapt
 	event := scriptLog{action, logHost(req.URL)}
 	if !scriptMethod(req.Method) || req.Header.Get("Upgrade") != "" || req.URL == nil {
 		event.write(log.Debugln, "skipped: unsupported request")
-		return outcomeSkipped, nil
+		return outcomeSkipped, nil, nil
 	}
 	body, ok, err := scriptBody(req.Context(), &req.Body, req.ContentLength, req.Header, event)
 	if !ok {
 		if err != nil {
-			return outcomeFailed, err
+			return outcomeFailed, nil, err
 		}
-		return outcomeSkipped, nil
+		return outcomeSkipped, nil, nil
 	}
 	if !reserveScriptSlot(req.Context()) {
 		event.write(log.Debugln, "skipped: execution slot unavailable")
-		return outcomeSkipped, nil
+		return outcomeSkipped, nil, nil
 	}
 	defer releaseScriptSlot()
 	afterBody := body
@@ -312,26 +322,36 @@ func rewriteScriptRequest(req *http.Request, p *scriptProgram, capture *ruleCapt
 	}
 	out, outcome := runMessageScript(req.Context(), p, scriptMessage{URL: req.URL.String(), Method: req.Method, Headers: req.Header, BodyBytes: body}, event)
 	if outcome != outcomeApplied {
-		return outcome, nil
+		return outcome, nil, nil
+	}
+	if out.LocalReply {
+		response, err := localReply(req, out.Status, out.Headers, out.BodyBytes)
+		if err != nil {
+			event.write(log.Warnln, "rejected: invalid local response")
+			return outcomeFailed, nil, nil
+		}
+		afterBody = out.BodyBytes
+		event.write(log.Infoln, "returned local response")
+		return outcomeApplied, response, nil
 	}
 	if !scriptMethod(out.Method) || (req.Method == http.MethodHead) != (out.Method == http.MethodHead) {
 		event.write(log.Warnln, "rejected: disallowed request method")
-		return outcomeFailed, nil
+		return outcomeFailed, nil, nil
 	}
 	u, ok := scriptURL(req.URL, out.URL)
 	if !ok {
 		event.write(log.Warnln, "rejected: disallowed request URL")
-		return outcomeFailed, nil
+		return outcomeFailed, nil, nil
 	}
 	if !bytes.Equal(body, out.BodyBytes) {
 		if len(req.Trailer) != 0 {
 			event.write(log.Warnln, "rejected: cannot replace body with trailers")
-			return outcomeFailed, nil
+			return outcomeFailed, nil, nil
 		}
 		size, ok := replaceScriptBody(&req.Body, out.BodyBytes, out.Headers)
 		if !ok {
 			event.write(log.Debugln, "skipped: body buffer slot unavailable")
-			return outcomeSkipped, nil
+			return outcomeSkipped, nil, nil
 		}
 		afterBody = out.BodyBytes
 		req.ContentLength = size
@@ -348,7 +368,7 @@ func rewriteScriptRequest(req *http.Request, p *scriptProgram, capture *ruleCapt
 	}
 	req.URL, req.Method, req.Header = u, out.Method, out.Headers
 	event.write(log.Infoln, "applied changes")
-	return outcomeApplied, nil
+	return outcomeApplied, nil, nil
 }
 
 func rewriteScriptResponse(req *http.Request, res *http.Response, p *scriptProgram, capture *ruleCapture) (string, error) {

@@ -34,6 +34,9 @@ func CanRewriteResponseBody(contentLength int64, contentType string) bool {
 
 func canRewriteContentType(contentType string) bool {
 	contentType = strings.ToLower(contentType)
+	if media, _, _ := strings.Cut(contentType, ";"); strings.HasPrefix(media, "application/") && strings.HasSuffix(strings.TrimSpace(media), "+json") {
+		return true
+	}
 	for _, v := range allowContentType {
 		if strings.HasPrefix(contentType, v) {
 			return true

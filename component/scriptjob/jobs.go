@@ -4,6 +4,7 @@ package scriptjob
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -17,6 +18,10 @@ import (
 )
 
 type RawDefinition struct {
+	ModuleID     string   `yaml:"-" json:"-"`
+	RawName      string   `yaml:"-" json:"-"`
+	Kind         string   `yaml:"kind" json:"kind"`
+	Event        string   `yaml:"event" json:"event"`
 	Name         string   `yaml:"name" json:"name"`
 	Script       string   `yaml:"script" json:"script"`
 	Cron         string   `yaml:"cron" json:"cron"`
@@ -25,19 +30,21 @@ type RawDefinition struct {
 }
 
 type Info struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Cron string `json:"cron,omitempty"`
+	ModuleID string `json:"moduleID,omitempty"`
+	RawName  string `json:"rawName,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Cron     string `json:"cron,omitempty"`
 }
 
 type Definition struct {
 	Info
+	event        string
 	source       string
 	networkHosts []string
 	schedule     cron.Schedule
 }
-
-var parser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 
 func Parse(raw []RawDefinition) ([]Definition, error) {
 	var defs []Definition
@@ -52,13 +59,41 @@ func Parse(raw []RawDefinition) ([]Definition, error) {
 		}
 		seen[name] = true
 		expr := strings.TrimSpace(row.Cron)
+		kind := row.Kind
+		event := row.Event
+		if row.ModuleID == "" {
+			kind, event = "", ""
+		} else {
+			switch kind {
+			case "":
+				kind = "manual"
+				if expr != "" {
+					kind = "cron"
+				}
+			case "network-changed":
+				event = "network-changed"
+			case "event":
+				if event == "engine-started" {
+					event = "start"
+				}
+				if event != "network-changed" && event != "network-change" && event != "start" && event != "wake" && event != "profile-reloaded" && event != "notification" {
+					return nil, fmt.Errorf("mitm.jobs[%d]: unsupported event", i)
+				}
+				if event == "network-change" {
+					event = "network-changed"
+				}
+			case "manual", "panel", "generic", "cron":
+			default:
+				return nil, fmt.Errorf("mitm.jobs[%d]: unsupported kind", i)
+			}
+			if (kind == "cron") != (expr != "") || (event != "" && kind != "event" && kind != "network-changed") {
+				return nil, fmt.Errorf("mitm.jobs[%d]: conflicting job triggers", i)
+			}
+		}
 		var schedule cron.Schedule
 		if expr != "" {
-			if len(strings.Fields(expr)) != 5 || strings.Contains(expr, "=") {
-				return nil, fmt.Errorf("mitm.jobs[%d].cron: expected five cron fields", i)
-			}
 			var err error
-			schedule, err = parser.Parse(expr)
+			schedule, err = ParseSchedule(expr)
 			if err != nil {
 				return nil, fmt.Errorf("mitm.jobs[%d].cron: %w", i, err)
 			}
@@ -70,7 +105,7 @@ func Parse(raw []RawDefinition) ([]Definition, error) {
 			return nil, fmt.Errorf("mitm.jobs[%d].network-hosts: %w", i, err)
 		}
 		defs = append(defs, Definition{
-			Info: Info{Name: name, Cron: expr}, source: row.Script,
+			Info: Info{Name: name, Cron: expr, Kind: kind, RawName: row.RawName, ModuleID: row.ModuleID}, source: row.Script, event: event,
 			networkHosts: slices.Clone(row.NetworkHosts), schedule: schedule,
 		})
 	}
@@ -95,7 +130,7 @@ func (j *job) run(caller context.Context, trigger, input string) (string, error)
 	defer cancel()
 	stop := context.AfterFunc(j.ctx, cancel)
 	defer stop()
-	return rewrite.RunScriptTask(ctx, j.definition.source, trigger, input, j.definition.networkHosts)
+	return rewrite.RunModuleScriptTask(ctx, j.definition.source, trigger, input, j.definition.networkHosts, j.definition.ModuleID)
 }
 
 // Run is the cron.Job callback. Avoid recording script input or results in logs.
@@ -196,5 +231,73 @@ func (r *Registry) Run(ctx context.Context, name, id, input string) (string, err
 	if j == nil || j.definition.ID != id {
 		return "", ErrUnavailable
 	}
-	return j.run(ctx, "manual", input)
+	trigger := "manual"
+	if j.definition.Kind == "panel" || j.definition.Kind == "generic" {
+		trigger = j.definition.Kind
+	}
+	return j.run(ctx, trigger, input)
+}
+
+// RunNotification isolates the tapped notification from unrelated modules.
+// The caller supplies the owner from the trusted notification record, not JS.
+func (r *Registry) RunNotification(ctx context.Context, moduleID, input string) error {
+	if moduleID == "" {
+		return ErrUnavailable
+	}
+	var tap struct {
+		Event string `json:"event"`
+	}
+	if len(input) > 64<<10 || json.Unmarshal([]byte(input), &tap) != nil || tap.Event != "notification" {
+		return errors.New("invalid notification event")
+	}
+	jobs := r.eventJobs("notification", moduleID)
+	if len(jobs) == 0 {
+		return ErrUnavailable
+	}
+	var result error
+	for _, j := range jobs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := j.run(ctx, "event", input); err != nil {
+			result = errors.Join(result, err)
+		}
+	}
+	return result
+}
+
+func (r *Registry) eventJobs(event, moduleID string) []*job {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var jobs []*job
+	for _, info := range r.list {
+		if j := r.jobs[info.Name]; j.definition.event == event && (moduleID == "" || info.ModuleID == moduleID) {
+			jobs = append(jobs, j)
+		}
+	}
+	return jobs
+}
+
+// Dispatch takes a snapshot under the registry lock and leaves execution on
+// a worker. The existing job cancellation fence prevents stale invocations.
+func (r *Registry) Dispatch(event string) {
+	switch event {
+	case "network-changed", "start", "wake", "profile-reloaded":
+	default:
+		return
+	}
+	jobs := r.eventJobs(event, "")
+	if len(jobs) == 0 {
+		return
+	}
+	go func() {
+		for _, j := range jobs {
+			if j.ctx.Err() != nil {
+				return
+			}
+			if _, err := j.run(j.ctx, j.definition.Kind, `{"event":"`+event+`"}`); err != nil && j.ctx.Err() == nil {
+				log.Warnln("[MITM] event job %q: %v", j.definition.Name, err)
+			}
+		}
+	}()
 }

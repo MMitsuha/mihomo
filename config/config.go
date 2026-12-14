@@ -196,26 +196,28 @@ type TLS struct {
 
 // Config is mihomo config manager
 type Config struct {
-	General       *General
-	Controller    *Controller
-	Experimental  *Experimental
-	IPTables      *IPTables
-	NTP           *NTP
-	DNS           *DNS
-	Hosts         *trie.DomainTrie[resolver.HostValue]
-	Profile       *Profile
-	Rules         []C.Rule
-	SubRules      map[string][]C.Rule
-	Users         []auth.AuthUser
-	Proxies       map[string]C.Proxy
-	Listeners     map[string]C.InboundListener
-	Providers     map[string]P.ProxyProvider
-	RuleProviders map[string]P.RuleProvider
-	Tunnels       []LC.Tunnel
-	Sniffer       *sniffer.Config
-	TLS           *TLS
-	Mitm          *C.MitmConfig
-	ScriptJobs    []scriptjob.Definition
+	General        *General
+	Controller     *Controller
+	Experimental   *Experimental
+	IPTables       *IPTables
+	NTP            *NTP
+	DNS            *DNS
+	Hosts          *trie.DomainTrie[resolver.HostValue]
+	Profile        *Profile
+	Rules          []C.Rule
+	SubRules       map[string][]C.Rule
+	Users          []auth.AuthUser
+	Proxies        map[string]C.Proxy
+	Listeners      map[string]C.InboundListener
+	Providers      map[string]P.ProxyProvider
+	RuleProviders  map[string]P.RuleProvider
+	Tunnels        []LC.Tunnel
+	Sniffer        *sniffer.Config
+	TLS            *TLS
+	Mitm           *C.MitmConfig
+	ScriptJobs     []scriptjob.Definition
+	ModulePolicies map[string]bool
+	ModuleControls map[string]bool
 }
 
 type RawCors struct {
@@ -408,8 +410,14 @@ type RawTLS struct {
 }
 
 type RawMitm struct {
+	HTTPOnly           bool                      `yaml:"-" json:"-"`
+	AdditionalScopes   []MitmPortScope           `yaml:"-" json:"-"`
+	PolicyModule       string                    `yaml:"-" json:"-"`
+	AllowControl       bool                      `yaml:"-" json:"-"`
 	Enable             bool                      `yaml:"enable" json:"enable"`
 	Domain             []string                  `yaml:"domain" json:"domain"`
+	ExcludeDomain      []string                  `yaml:"exclude-domain" json:"exclude-domain"`
+	AutoQUICFallback   bool                      `yaml:"auto-quic-fallback" json:"auto-quic-fallback"`
 	Ports              []uint16                  `yaml:"ports" json:"ports"`
 	EncryptedSNIPolicy C.MitmEncryptedSNIPolicy  `yaml:"encrypted-sni-policy" json:"encrypted-sni-policy"`
 	Rules              []rewrite.RawMitmRule     `yaml:"rules" json:"rules"`
@@ -915,27 +923,35 @@ func parseMitm(rawMitm RawMitm, ruleProviders map[string]P.RuleProvider) (*C.Mit
 		return nil, err
 	}
 
-	domainMatchers, err := parseMitmDomain(rawMitm.Domain, ruleProviders)
+	domainMatchers, err := parseMitmDomain(rawMitm.Domain, "mitm.domain", ruleProviders)
+	if err != nil {
+		return nil, err
+	}
+	excludeMatchers, err := parseMitmDomain(rawMitm.ExcludeDomain, "mitm.exclude-domain", ruleProviders)
 	if err != nil {
 		return nil, err
 	}
 
 	return &C.MitmConfig{
-		Enable:             rawMitm.Enable,
-		Domain:             rawMitm.Domain,
-		Ports:              rawMitm.Ports,
-		Rules:              rules,
-		DomainMatchers:     domainMatchers,
-		EncryptedSNIPolicy: rawMitm.EncryptedSNIPolicy,
+		Enable:                rawMitm.Enable,
+		Domain:                rawMitm.Domain,
+		ExcludeDomain:         rawMitm.ExcludeDomain,
+		ExcludeDomainMatchers: excludeMatchers,
+		AutoQUICFallback:      rawMitm.AutoQUICFallback,
+		Ports:                 rawMitm.Ports,
+		Rules:                 rules,
+		DomainMatchers:        domainMatchers,
+		EncryptedSNIPolicy:    rawMitm.EncryptedSNIPolicy,
 	}, nil
 }
 
-func parseMitmDomain(domains []string, ruleProviders map[string]P.RuleProvider) ([]C.DomainMatcher, error) {
-	domainMatchers, err := parseDomain(domains, nil, "mitm.domain", ruleProviders)
+func parseMitmDomain(domains []string, field string, ruleProviders map[string]P.RuleProvider) ([]C.DomainMatcher, error) {
+	domains, special := splitMitmHosts(domains)
+	domainMatchers, err := parseDomain(domains, nil, field, ruleProviders)
 	if err != nil {
-		return nil, fmt.Errorf("error in mitm.domain, error:%w", err)
+		return nil, fmt.Errorf("error in %s, error:%w", field, err)
 	}
-	return domainMatchers, nil
+	return append(domainMatchers, special...), nil
 }
 
 func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {

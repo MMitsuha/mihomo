@@ -40,6 +40,7 @@ import (
 	"github.com/metacubex/mihomo/listener/tproxy"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp/ntp"
+	"github.com/metacubex/mihomo/rewrite"
 	"github.com/metacubex/mihomo/tunnel"
 )
 
@@ -88,6 +89,8 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	log.SetLevel(cfg.General.LogLevel)
 
 	scriptjob.Active.Replace(nil)
+	rewrite.SetScriptPolicy(nil)
+	rewrite.SetScriptProxy(nil)
 	tunnel.OnSuspend()
 
 	ca.ResetCertificate()
@@ -124,6 +127,16 @@ func ApplyConfig(cfg *config.Config, force bool) {
 
 	resolver.ResetConnection()
 	if cfg.Mitm != nil && cfg.Mitm.Enable {
+		if len(cfg.ModulePolicies) > 0 {
+			grants, proxies := cfg.ModulePolicies, cfg.Proxies
+			rewrite.SetScriptControls(modulePolicy(grants, proxies), moduleControl(cfg.ModuleControls, proxies, cfg.Rules, cfg.General.IPv6))
+			rewrite.SetScriptProxy(func(id, name string) C.Proxy {
+				if !grants[id] {
+					return nil
+				}
+				return proxies[name]
+			})
+		}
 		scriptjob.Active.Replace(cfg.ScriptJobs)
 	}
 }
@@ -544,6 +557,8 @@ func Shutdown() {
 	mux.Lock()
 	defer mux.Unlock()
 	scriptjob.Active.Replace(nil)
+	rewrite.SetScriptPolicy(nil)
+	rewrite.SetScriptProxy(nil)
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()

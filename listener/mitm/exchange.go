@@ -57,6 +57,9 @@ func (p *httpProxy) exchange(session *Session) {
 	removeExtraHTTPHostPort(request)
 
 	newReq, newRes := p.handler.HandleRequest(session)
+	if session.dropped {
+		return
+	}
 	if newReq != nil {
 		session.request = newReq
 		request = newReq

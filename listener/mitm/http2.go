@@ -29,6 +29,10 @@ func (p *httpProxy) handleHTTP2(w http.ResponseWriter, req *http.Request) {
 		session.response.Close = true
 	} else {
 		p.exchange(session)
+		if session.dropped {
+			// Abort only the rejected stream, not the multiplexed connection.
+			panic(http.ErrAbortHandler)
+		}
 	}
 	if err := writeHTTPResponse(w, session); err != nil {
 		p.handler.HandleError(session, err)

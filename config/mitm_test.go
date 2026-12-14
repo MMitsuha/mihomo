@@ -15,6 +15,35 @@ import (
 	"golang.org/x/exp/slices"
 )
 
+func TestParseMitmDomainExclusions(t *testing.T) {
+	raw, err := UnmarshalRawConfig([]byte(`
+mitm:
+  enable: true
+  ports: [443]
+  domain: [+.example.org]
+  exclude-domain: [private.example.org]
+  auto-quic-fallback: true
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseMitm(raw.Mitm, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AutoQUICFallback || !cfg.ShouldHandleDomain("example.org") || cfg.ShouldHandleDomain("private.EXAMPLE.ORG.") || cfg.ShouldHandleDomain("other.test") {
+		t.Fatal("excluded domains should override the domain filter")
+	}
+	raw.Mitm.Domain = nil
+	cfg, err = parseMitm(raw.Mitm, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.HasDomainFilter() || cfg.ShouldHandleDomain("") || cfg.ShouldHandleDomain("private.example.org") || !cfg.ShouldHandleDomain("other.test") {
+		t.Fatal("an exclusion-only filter must still check the host")
+	}
+}
+
 func TestParseMitmRequiresActionOnActiveRule(t *testing.T) {
 	const profile = "mitm:\n  enable: true\n  rules:\n    - {url: other, enabled: false}\n    - {url: 'a.example'%s}\n"
 	for _, field := range []string{"", ", action: null"} {

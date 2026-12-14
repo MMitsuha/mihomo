@@ -13,6 +13,54 @@ import (
 	"github.com/metacubex/tls"
 )
 
+func TestMitmQUICFallback(t *testing.T) {
+	reject, direct := &struct{ C.Proxy }{}, &struct{ C.Proxy }{}
+	oldProxies, oldProviders := UpdateProxies(map[string]C.Proxy{"REJECT": reject, "DIRECT": direct}, nil)
+	defer UpdateProxies(oldProxies, oldProviders)
+	defer SetMode(Mode())
+	SetMode(Direct)
+	cfg := &C.MitmConfig{
+		Enable: true, AutoQUICFallback: true, Ports: []uint16{443},
+		DomainMatchers:        testMitmDomainMatchers(t, "example.org"),
+		ExcludeDomainMatchers: testMitmDomainMatchers(t, "private.example.org"),
+	}
+	defer restoreMitmConfigForTest(setMitmConfigForTest(cfg))(t)
+	udp := &C.Metadata{Host: "api.example.org", DstPort: 443, NetWork: C.UDP, Type: C.TUN}
+	check := func(name string, metadata *C.Metadata, want C.Proxy) {
+		t.Helper()
+		got, _, err := resolveMetadata(metadata.Clone())
+		if err != nil || got != want {
+			t.Errorf("%s: rejected %t, want %t; err %v", name, got == reject, want == reject, err)
+		}
+	}
+	check("matching", udp, reject)
+	for name, change := range map[string]func(*C.Metadata){
+		"tcp":        func(m *C.Metadata) { m.NetWork = C.TCP },
+		"other port": func(m *C.Metadata) { m.DstPort = 444 },
+		"unrelated":  func(m *C.Metadata) { m.Host = "other.org" },
+		"unknown":    func(m *C.Metadata) { m.Host = "" },
+		"excluded":   func(m *C.Metadata) { m.SniffHost = "private.example.org" },
+		"internal":   func(m *C.Metadata) { m.Type = C.INNER },
+	} {
+		m := udp.Clone()
+		change(m)
+		check(name, m, direct)
+	}
+	for name, change := range map[string]func(*C.MitmConfig){
+		"disabled":  func(c *C.MitmConfig) { c.Enable = false },
+		"opt-out":   func(c *C.MitmConfig) { c.AutoQUICFallback = false },
+		"port-only": func(c *C.MitmConfig) { c.DomainMatchers = nil },
+		"http only": func(c *C.MitmConfig) { c.Ports = []uint16{80} },
+	} {
+		layer := *cfg
+		change(&layer)
+		UpdateMitm(&C.MitmConfig{Layers: []*C.MitmConfig{&layer}})
+		check(name, udp, direct)
+		UpdateMitm(&C.MitmConfig{Layers: []*C.MitmConfig{&layer, cfg}})
+		check(name+" plus enabled module", udp, reject)
+	}
+}
+
 func TestMitmPrefilterReadsFragmentedHost(t *testing.T) {
 	defer restoreMitmConfigForTest(setMitmConfigForTest(&C.MitmConfig{
 		Enable: true, Ports: []uint16{80}, DomainMatchers: testMitmDomainMatchers(t, "example.com"),

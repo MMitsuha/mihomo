@@ -10,9 +10,15 @@ import (
 type Session struct {
 	request  *http.Request
 	response *http.Response
+	dropped  bool
 
 	inboundBody io.Closer
 	props       map[string]any
+}
+
+// Drop terminates this exchange without dialing upstream or writing a reply.
+func (s *Session) Drop() {
+	s.dropped = true
 }
 
 func (s *Session) Request() *http.Request {

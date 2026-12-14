@@ -26,20 +26,33 @@ type scriptRequest struct {
 }
 
 type scriptMessage struct {
-	URL       string              `json:"url"`
-	Method    string              `json:"method,omitempty"`
-	Status    int                 `json:"status,omitempty"`
-	Headers   map[string][]string `json:"headers"`
-	Body      string              `json:"-"`
-	BodyBytes []byte              `json:"-"` // A non-nil slice carries the exact wire payload after content decoding.
-	Request   *scriptRequest      `json:"request,omitempty"`
+	URL        string              `json:"url"`
+	Method     string              `json:"method,omitempty"`
+	Status     int                 `json:"status,omitempty"`
+	LocalReply bool                `json:"-"`
+	Headers    map[string][]string `json:"headers"`
+	Body       string              `json:"-"`
+	BodyBytes  []byte              `json:"-"` // A non-nil slice carries the exact wire payload after content decoding.
+	Request    *scriptRequest      `json:"request,omitempty"`
 }
 
 type scriptProgram struct {
 	code         *quickjs.Program
 	binary       bool
+	moduleID     string
+	xml          bool
 	storageScope string
 	networkHosts []string
+	compat       *scriptCompatibility
+}
+
+// Only the host catalog can provide this identity. Script text and imported
+// metadata must never name a bucket, even if they declare a module ID.
+func (p *scriptProgram) setModule(moduleID string) {
+	if moduleID != "" {
+		p.moduleID = moduleID
+		p.storageScope = "mitm-module:" + moduleID
+	}
 }
 
 // ValidateScript checks source syntax without executing profile code.
@@ -59,11 +72,18 @@ func compileScriptEntry(source, entry string) (*scriptProgram, error) {
 	if strings.TrimSpace(source) == "" || !utf8.ValidString(source) {
 		return nil, fmt.Errorf("expected a UTF-8 JavaScript program defining %s", entry)
 	}
+	compat, err := readScriptCompatibility(source)
+	if err != nil {
+		return nil, err
+	}
 	code, err := quickjs.Compile(entry+".js", source+"\n;typeof "+entry+" === 'function' ? "+entry+" : undefined")
 	if err != nil {
 		return nil, fmt.Errorf("invalid JavaScript: %w", err)
 	}
-	return &scriptProgram{code: code, storageScope: scriptStorageScope(source)}, nil
+	return &scriptProgram{
+		code: code, storageScope: scriptStorageScope(source), compat: compat,
+		xml: strings.Contains(source, "DOMParser") || strings.Contains(source, "XMLSerializer"),
+	}, nil
 }
 
 // Only the bridge-owned result crosses back into Go. All access to user
@@ -73,13 +93,17 @@ const scriptBridge = `(() => {
 	const parse = JSON.parse, stringify = JSON.stringify
 	const typedArray = Object.getPrototypeOf(Uint8Array.prototype)
 	const brand = Function.call.bind(Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag).get)
-	return (rewrite, input, text, bytes) => {
+	return async (rewrite, input, text, bytes) => {
 		const message = parse(input)
 		message.body = text
 		message.bodyBytes = bytes
-		let result = rewrite(message)
+		return pack(await rewrite(message), message, text)
+	}
+	function pack(result, message, text) {
 		if (result && typeof result.toJSON === "function") result = result.toJSON("")
 		if (!result || typeof result !== "object") return null
+		const localReply = result.localReply === true
+		if (localReply) text = ""
 		const hasText = "body" in result, hasBytes = "bodyBytes" in result
 		if ((!hasText && !hasBytes) || (result === message && (!hasText || !hasBytes))) return null
 		const body = hasText ? result.body : text
@@ -88,7 +112,7 @@ const scriptBridge = `(() => {
 
 		// Serialize only the HTTP metadata. Typed arrays can have a million
 		// enumerable indices, and arbitrary binary input need not be UTF-8.
-		const metadata = stringify({__proto__: null, url: result.url,
+		const metadata = stringify({__proto__: null, localReply, url: localReply ? message.url : result.url,
 			method: result.method, status: result.status, headers: result.headers})
 		return {__proto__: null, metadata, body: body === text ? null : body, bodyBytes}
 	}
@@ -115,13 +139,13 @@ func (p *scriptProgram) runContext(parent context.Context, input scriptMessage) 
 		return scriptMessage{}, err
 	}
 	defer execution.close()
-	ctx, vm, fn, bridge := execution.ctx, execution.vm, execution.entry, execution.bridge
+	ctx, vm := execution.ctx, execution.vm
 	raw := input.BodyBytes
 	if raw == nil {
 		raw = []byte(input.Body)
 	}
 	text := strings.ToValidUTF8(string(raw), "\uFFFD")
-	value, err := bridge.CallContext(ctx, fn, string(data), text, vm.NewBytes(raw))
+	value, err := execution.call(string(data), text, vm.NewBytes(raw))
 	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 		return scriptMessage{}, errScriptTimeout
 	}
@@ -140,6 +164,9 @@ func (p *scriptProgram) runContext(parent context.Context, input scriptMessage) 
 		return scriptMessage{}, err
 	}
 	out.Request = input.Request
+	if out.LocalReply {
+		raw = []byte{}
+	}
 	payload, err := scriptResultBody(value, raw)
 	if err != nil {
 		return scriptMessage{}, err
@@ -190,17 +217,22 @@ func scriptResultBody(value quickjs.Value, original []byte) ([]byte, error) {
 func decodeScriptMessage(data string, isRequest bool) (scriptMessage, error) {
 	// Pointers distinguish absent and null fields from valid empty strings.
 	var fields struct {
-		URL     *string              `json:"url"`
-		Method  *string              `json:"method"`
-		Status  *int                 `json:"status"`
-		Headers map[string][]*string `json:"headers"`
+		URL        *string              `json:"url"`
+		Method     *string              `json:"method"`
+		Status     *int                 `json:"status"`
+		LocalReply bool                 `json:"localReply"`
+		Headers    map[string][]*string `json:"headers"`
 	}
 	dec := json.NewDecoder(strings.NewReader(data))
 	if err := dec.Decode(&fields); err != nil || fields.URL == nil || fields.Headers == nil {
 		return scriptMessage{}, errScriptMessage
 	}
 	out := scriptMessage{URL: *fields.URL, Headers: make(map[string][]string, len(fields.Headers))}
-	if isRequest {
+	if fields.LocalReply && !isRequest {
+		return scriptMessage{}, errScriptMessage
+	}
+	out.LocalReply = fields.LocalReply
+	if isRequest && !out.LocalReply {
 		if fields.Method == nil || fields.Status != nil {
 			return scriptMessage{}, errScriptMessage
 		}

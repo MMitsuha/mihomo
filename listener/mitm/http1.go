@@ -111,6 +111,9 @@ func (p *httpProxy) handleHTTP1(conn *N.BufferedConn, session *Session, watch *h
 	}
 
 	p.exchange(session)
+	if session.dropped {
+		return false, nil
+	}
 	res := session.response
 	if res.StatusCode == http.StatusSwitchingProtocols {
 		if upstream, ok := res.Body.(io.ReadWriteCloser); ok && isWebsocketUpgrade(session.request.Header) && isWebsocketUpgrade(res.Header) {
