@@ -33,6 +33,9 @@ func selectMitmLayers(layers []*C.MitmConfig, metadata *C.Metadata, prefilter mi
 		if !layer.ShouldHandle(metadata.DstPort) {
 			continue
 		}
+		if (layer.AllPorts || layer.RequireProtocol) && prefilter.host == "" {
+			continue
+		}
 		// Plain HTTP selectors require a parsed HTTP authority. A TLS SNI
 		// or an unclassified connection's fallback host is not sufficient.
 		if layer.HTTPOnly && (!prefilter.plainHTTP || prefilter.host == "") {

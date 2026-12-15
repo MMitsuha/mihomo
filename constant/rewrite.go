@@ -227,6 +227,9 @@ func (p MitmEncryptedSNIPolicy) String() string {
 }
 
 type MitmConfig struct {
+	AllPorts              bool                   `json:"-"`
+	RequireProtocol       bool                   `json:"-"`
+	ExceptPorts           map[uint16]bool        `json:"-"`
 	HTTPOnly              bool                   `json:"-"`
 	Layers                []*MitmConfig          `json:"-"`
 	Enable                bool                   `json:"enable"`
@@ -241,8 +244,11 @@ type MitmConfig struct {
 }
 
 func (m *MitmConfig) ShouldHandle(port uint16) bool {
-	if m == nil || !m.Enable {
+	if m == nil || !m.Enable || port == 0 {
 		return false
+	}
+	if m.AllPorts {
+		return !m.ExceptPorts[port]
 	}
 	for _, candidate := range m.Ports {
 		if candidate == port {

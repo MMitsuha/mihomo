@@ -410,6 +410,8 @@ type RawTLS struct {
 }
 
 type RawMitm struct {
+	AllPorts           bool                      `yaml:"-" json:"-"`
+	Bypass             []string                  `yaml:"-" json:"-"`
 	HTTPOnly           bool                      `yaml:"-" json:"-"`
 	AdditionalScopes   []MitmPortScope           `yaml:"-" json:"-"`
 	PolicyModule       string                    `yaml:"-" json:"-"`
@@ -918,7 +920,11 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
 }
 
 func parseMitm(rawMitm RawMitm, ruleProviders map[string]P.RuleProvider) (*C.MitmConfig, error) {
-	rules, err := rewrite.ParseRewriteRules(rawMitm.Rules)
+	return parseMitmWithCache(rawMitm, ruleProviders, make(rewrite.ScriptCache))
+}
+
+func parseMitmWithCache(rawMitm RawMitm, ruleProviders map[string]P.RuleProvider, cache rewrite.ScriptCache) (*C.MitmConfig, error) {
+	rules, err := cache.ParseRewriteRules(rawMitm.Rules)
 	if err != nil {
 		return nil, err
 	}

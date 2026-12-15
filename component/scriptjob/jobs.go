@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,15 +17,16 @@ import (
 )
 
 type RawDefinition struct {
-	ModuleID     string   `yaml:"-" json:"-"`
-	RawName      string   `yaml:"-" json:"-"`
-	Kind         string   `yaml:"kind" json:"kind"`
-	Event        string   `yaml:"event" json:"event"`
-	Name         string   `yaml:"name" json:"name"`
-	Script       string   `yaml:"script" json:"script"`
-	Cron         string   `yaml:"cron" json:"cron"`
-	Enabled      *bool    `yaml:"enabled" json:"enabled"`
-	NetworkHosts []string `yaml:"network-hosts" json:"network-hosts"`
+	ModuleID       string   `yaml:"-" json:"-"`
+	RawName        string   `yaml:"-" json:"-"`
+	Kind           string   `yaml:"kind" json:"kind"`
+	Event          string   `yaml:"event" json:"event"`
+	Name           string   `yaml:"name" json:"name"`
+	Script         string   `yaml:"script" json:"script"`
+	ScriptArgument *string  `yaml:"script-argument,omitempty" json:"script-argument,omitempty"`
+	Cron           string   `yaml:"cron" json:"cron"`
+	Enabled        *bool    `yaml:"enabled" json:"enabled"`
+	NetworkHosts   []string `yaml:"network-hosts" json:"network-hosts"`
 }
 
 type Info struct {
@@ -40,13 +40,16 @@ type Info struct {
 
 type Definition struct {
 	Info
-	event        string
-	source       string
-	networkHosts []string
-	schedule     cron.Schedule
+	event    string
+	program  *rewrite.TaskProgram
+	schedule cron.Schedule
 }
 
 func Parse(raw []RawDefinition) ([]Definition, error) {
+	return ParseWithCache(raw, make(rewrite.ScriptCache))
+}
+
+func ParseWithCache(raw []RawDefinition, cache rewrite.ScriptCache) ([]Definition, error) {
 	var defs []Definition
 	seen := make(map[string]bool)
 	for i, row := range raw {
@@ -98,15 +101,15 @@ func Parse(raw []RawDefinition) ([]Definition, error) {
 				return nil, fmt.Errorf("mitm.jobs[%d].cron: %w", i, err)
 			}
 		}
-		if err := rewrite.ValidateTaskScript(row.Script); err != nil {
-			return nil, fmt.Errorf("mitm.jobs[%d].script: %w", i, err)
-		}
 		if err := rewrite.ValidateScriptNetworkHosts(row.NetworkHosts); err != nil {
 			return nil, fmt.Errorf("mitm.jobs[%d].network-hosts: %w", i, err)
 		}
+		program, err := cache.CompileTask(row.Script, row.ModuleID, row.ScriptArgument, row.NetworkHosts)
+		if err != nil {
+			return nil, fmt.Errorf("mitm.jobs[%d].script: %w", i, err)
+		}
 		defs = append(defs, Definition{
-			Info: Info{Name: name, Cron: expr, Kind: kind, RawName: row.RawName, ModuleID: row.ModuleID}, source: row.Script, event: event,
-			networkHosts: slices.Clone(row.NetworkHosts), schedule: schedule,
+			Info: Info{Name: name, Cron: expr, Kind: kind, RawName: row.RawName, ModuleID: row.ModuleID}, program: program, event: event, schedule: schedule,
 		})
 	}
 	return defs, nil
@@ -130,7 +133,7 @@ func (j *job) run(caller context.Context, trigger, input string) (string, error)
 	defer cancel()
 	stop := context.AfterFunc(j.ctx, cancel)
 	defer stop()
-	return rewrite.RunModuleScriptTask(ctx, j.definition.source, trigger, input, j.definition.networkHosts, j.definition.ModuleID)
+	return j.definition.program.Run(ctx, trigger, input)
 }
 
 // Run is the cron.Job callback. Avoid recording script input or results in logs.

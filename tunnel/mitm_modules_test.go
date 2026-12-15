@@ -53,3 +53,23 @@ func TestMitmModuleScopeAndPriority(t *testing.T) {
 		}
 	}
 }
+
+func TestMitmAllPortsRequiresProtocolAndRespectsBypass(t *testing.T) {
+	layer := &C.MitmConfig{Enable: true, AllPorts: true, AutoQUICFallback: true, DomainMatchers: testMitmDomainMatchers(t, "example.org")}
+	group := &C.MitmConfig{Enable: true, AllPorts: true, Layers: []*C.MitmConfig{layer}, ExcludeDomainMatchers: testMitmDomainMatchers(t, "private.example.org")}
+	if !shouldFallbackQUIC(group, "www.example.org") || shouldFallbackQUIC(group, "private.example.org") || shouldFallbackQUIC(group, "other.test") {
+		t.Fatal("QUIC did not respect module exclusions")
+	}
+	meta := &C.Metadata{Host: "www.example.org", DstPort: 2222, NetWork: C.TCP}
+	if _, decision := selectMitmLayers(group.Layers, meta, mitmPrefilterResult{}); decision != mitmDecisionSkip {
+		t.Fatal("raw stream matched wildcard scope")
+	}
+	if _, decision := selectMitmLayers(group.Layers, meta, mitmPrefilterResult{host: meta.Host}); decision != mitmDecisionHandle {
+		t.Fatal("TLS did not match wildcard scope")
+	}
+	defer restoreMitmConfigForTest(setMitmConfigForTest(group))(t)
+	unrelated := &C.Metadata{Host: "other.test", DstPort: 2222, NetWork: C.TCP}
+	if _, decision := getMitmConfig(nil, unrelated); decision != mitmDecisionSkip {
+		t.Fatal("unrelated server-first protocol intercepted")
+	}
+}

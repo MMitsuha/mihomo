@@ -39,6 +39,7 @@ type RawMitmRule struct {
 	Enabled         *bool             `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	Description     string            `yaml:"description,omitempty" json:"description,omitempty"`
 	Script          string            `yaml:"script,omitempty" json:"script,omitempty"`
+	ScriptArgument  *string           `yaml:"script-argument,omitempty" json:"script-argument,omitempty"`
 	Url             string            `yaml:"url" json:"url"`
 	Action          C.RewriteType     `yaml:"action,omitempty" json:"action,omitempty"`
 	Old             *string           `yaml:"old" json:"old"`

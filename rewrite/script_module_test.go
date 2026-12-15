@@ -45,6 +45,19 @@ func TestModuleTriggerInput(t *testing.T) {
 	}
 }
 
+func TestModuleLibraryHostDetection(t *testing.T) {
+	for _, family := range []string{"stash", "surge", "loon", "qx"} {
+		source := CompatScript(`const host = $environment["stash-version"] ? "stash" :
+			$environment["surge-version"] ? "surge" : "$task" in globalThis ? "qx" : "loon";
+			const now = host === "surge" ? Date.now()/1000 : Date.now();
+			Promise.resolve().finally(()=>{ if (Math.abs(now - $script.startTime) < 1000) $done(host) })`, "", family, true)
+		got, err := RunModuleScriptTask(t.Context(), source, "manual", "", nil, testModuleID)
+		if err != nil || got != family {
+			t.Fatalf("%s got %q: %v", family, got, err)
+		}
+	}
+}
+
 func TestModuleWebHelpers(t *testing.T) {
 	source := CompatScript(`
 		const u = new URL("/a?q=a+b", "https://probe.test")

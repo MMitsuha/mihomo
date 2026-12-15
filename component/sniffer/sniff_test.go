@@ -277,6 +277,16 @@ func TestQUICHeaders(t *testing.T) {
 
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
+			if !test.invalid {
+				initial, err := hex.DecodeString(test.input[0])
+				require.NoError(t, err)
+				if len(initial) >= 1200 {
+					assert.True(t, IsQUICInitial(initial))
+					assert.False(t, IsQUICInitial(initial[:1199]))
+					initial[0] &= 0x7f
+					assert.False(t, IsQUICInitial(initial))
+				}
+			}
 			modes := []struct {
 				name             string
 				async            bool

@@ -105,6 +105,12 @@
 		if (!request) globalThis.$response = message(event)
 	}
 	globalThis.$environment = {app:"ProxyCat", params}
+	// Bundled libraries select a completion API by host. These markers
+	// identify the compatibility adapter, not an installed client version.
+	const started = Date.now()
+	globalThis.$script = {startTime: family === "surge" ? started / 1000 : started}
+	if (family === "stash") $environment["stash-version"] = "ProxyCat"
+	if (family === "surge") $environment["surge-version"] = "ProxyCat"
 	const read = key => storage.getItem(key)
 	const write = (value, key) => {
 		try {

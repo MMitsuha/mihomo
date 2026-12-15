@@ -173,6 +173,24 @@ func ValidateTaskScript(source string) error {
 	return err
 }
 
+// TaskProgram retains compiled code but never a JS runtime between triggers.
+type TaskProgram struct{ program *scriptProgram }
+
+func (cache ScriptCache) CompileTask(source, moduleID string, argument *string, networkHosts []string) (*TaskProgram, error) {
+	if err := ValidateScriptNetworkHosts(networkHosts); err != nil {
+		return nil, err
+	}
+	p, err := compileBoundScript(source, "run", moduleID, cache)
+	if err != nil {
+		return nil, err
+	}
+	if err = p.setArgument(argument); err != nil {
+		return nil, err
+	}
+	p.networkHosts = append([]string(nil), networkHosts...)
+	return &TaskProgram{program: p}, nil
+}
+
 // RunScriptTask runs a user- or scheduler-triggered task in a fresh, bounded
 // VM and returns the string provided by run(event) or its completion callback.
 func RunScriptTask(ctx context.Context, source, trigger, input string, networkHosts []string) (string, error) {
@@ -182,6 +200,14 @@ func RunScriptTask(ctx context.Context, source, trigger, input string, networkHo
 // RunModuleScriptTask runs in the namespace assigned by the module catalog.
 // A blank ID retains per-source storage for regular profile scripts.
 func RunModuleScriptTask(ctx context.Context, source, trigger, input string, networkHosts []string, moduleID string) (string, error) {
+	task, err := ScriptCache(nil).CompileTask(source, moduleID, nil, networkHosts)
+	if err != nil {
+		return "", err
+	}
+	return task.Run(ctx, trigger, input)
+}
+
+func (task *TaskProgram) Run(ctx context.Context, trigger, input string) (string, error) {
 	switch trigger {
 	case "manual", "cron", "event", "network-changed", "generic", "node", "panel":
 	default:
@@ -190,20 +216,11 @@ func RunModuleScriptTask(ctx context.Context, source, trigger, input string, net
 	if len(input) > 64<<10 {
 		return "", errors.New("invalid script task input")
 	}
-	if err := ValidateScriptNetworkHosts(networkHosts); err != nil {
-		return "", err
-	}
 	if !reserveScriptSlot(ctx) {
 		return "", errors.New("JavaScript execution slot unavailable")
 	}
 	defer releaseScriptSlot()
-	p, err := compileScriptEntry(source, "run")
-	if err != nil {
-		return "", err
-	}
-	p.networkHosts = networkHosts
-	p.setModule(moduleID)
-	exec, err := p.start(ctx, `(run, trigger, input) => run({trigger, input})`)
+	exec, err := task.program.start(ctx, `(run, trigger, input) => run({trigger, input})`)
 	if err != nil {
 		return "", err
 	}

@@ -98,8 +98,12 @@ func TestCronRunCancelledDuringReload(t *testing.T) {
 		proxycat.http({url: %q + "?trigger=" + event.trigger}, () => done("finished"))
 	}`, server.URL)
 	var r Registry
-	r.Replace([]Definition{{Info: Info{Name: "job"}, source: source,
-		networkHosts: []string{"127.0.0.1"}, schedule: &startSoon{}}})
+	defs, err := Parse([]RawDefinition{{Name: "job", Script: source, NetworkHosts: []string{"127.0.0.1"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defs[0].schedule = &startSoon{}
+	r.Replace(defs)
 	defer r.Replace(nil)
 	select {
 	case got := <-started:

@@ -29,12 +29,16 @@ func responseAction(action C.RewriteType) bool {
 
 // ParseRewriteRules keeps the profile order within each request and response list.
 func ParseRewriteRules(lines []RawMitmRule) (*RewriteRules, error) {
+	return make(ScriptCache).ParseRewriteRules(lines)
+}
+
+func (cache ScriptCache) ParseRewriteRules(lines []RawMitmRule) (*RewriteRules, error) {
 	rules := &RewriteRules{}
 	for idx, line := range lines {
 		if line.Enabled != nil && !*line.Enabled {
 			continue
 		}
-		rule, err := ParseRewrite(line)
+		rule, err := cache.parseRewrite(line)
 		if err != nil {
 			return nil, fmt.Errorf("mitm.rules[%d].%w", idx, err)
 		}
@@ -48,6 +52,10 @@ func ParseRewriteRules(lines []RawMitmRule) (*RewriteRules, error) {
 }
 
 func ParseRewrite(line RawMitmRule) (C.Rewrite, error) {
+	return ScriptCache(nil).parseRewrite(line)
+}
+
+func (cache ScriptCache) parseRewrite(line RawMitmRule) (C.Rewrite, error) {
 	if line.Action == C.MitmUnspecified {
 		return nil, fmt.Errorf("action: required")
 	}
@@ -123,12 +131,14 @@ func ParseRewrite(line RawMitmRule) (C.Rewrite, error) {
 		if err := ValidateScriptNetworkHosts(line.NetworkHosts); err != nil {
 			return nil, fmt.Errorf("network-hosts: %w", err)
 		}
-		program, err := compileScript(line.Script)
+		program, err := compileBoundScript(line.Script, "rewrite", line.ModuleID, cache)
 		if err != nil {
 			return nil, fmt.Errorf("script: %w", err)
 		}
 		program.binary = line.Action == C.MitmResponseJSBinary || line.Action == C.MitmRequestJSBinary
-		program.setModule(line.ModuleID)
+		if err := program.setArgument(line.ScriptArgument); err != nil {
+			return nil, err
+		}
 		program.networkHosts = append([]string(nil), line.NetworkHosts...)
 		return &scriptRule{RewriteRule: rule, program: program}, nil
 	case C.Mitm302, C.Mitm307:

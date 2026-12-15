@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	maxScriptSource = 256 << 10
-	scriptHeapLimit = 16 << 20
-	scriptTimeout   = 250 * time.Millisecond
+	maxScriptSource      = 256 << 10
+	MaxModuleScriptBytes = 2 << 20
+	scriptHeapLimit      = 16 << 20
+	scriptTimeout        = 250 * time.Millisecond
 )
 
 type scriptRequest struct {
@@ -66,8 +67,20 @@ func compileScript(source string) (*scriptProgram, error) {
 }
 
 func compileScriptEntry(source, entry string) (*scriptProgram, error) {
-	if len(source) > maxScriptSource {
+	return compileBoundScript(source, entry, "", nil)
+}
+
+// Program objects contain no runtime values. The cache is discarded after
+// configuration parsing; permissions and storage belong to each invocation.
+type scriptKey struct{ entry, body string }
+type ScriptCache map[scriptKey]*quickjs.Program
+
+func compileBoundScript(source, entry, moduleID string, cache ScriptCache) (*scriptProgram, error) {
+	if moduleID == "" && len(source) > maxScriptSource {
 		return nil, errors.New("JavaScript source exceeds 256 KiB")
+	}
+	if len(source) > MaxModuleScriptBytes && (!strings.HasPrefix(source, compatibilityMarker) || len(source) > MaxModuleScriptBytes+(64<<10)) {
+		return nil, errors.New("module script exceeds 2 MiB")
 	}
 	if strings.TrimSpace(source) == "" || !utf8.ValidString(source) {
 		return nil, fmt.Errorf("expected a UTF-8 JavaScript program defining %s", entry)
@@ -76,14 +89,38 @@ func compileScriptEntry(source, entry string) (*scriptProgram, error) {
 	if err != nil {
 		return nil, err
 	}
-	code, err := quickjs.Compile(entry+".js", source+"\n;typeof "+entry+" === 'function' ? "+entry+" : undefined")
-	if err != nil {
-		return nil, fmt.Errorf("invalid JavaScript: %w", err)
+	body := source
+	if compat != nil {
+		_, body, _ = strings.Cut(source, "\n")
 	}
-	return &scriptProgram{
-		code: code, storageScope: scriptStorageScope(source), compat: compat,
-		xml: strings.Contains(source, "DOMParser") || strings.Contains(source, "XMLSerializer"),
-	}, nil
+	key := scriptKey{entry, body}
+	code := cache[key]
+	if code == nil {
+		code, err = quickjs.Compile(entry+".js", body+"\n;typeof "+entry+" === 'function' ? "+entry+" : undefined")
+		if err != nil {
+			return nil, fmt.Errorf("invalid JavaScript: %w", err)
+		}
+		if cache != nil {
+			cache[key] = code
+		}
+	}
+	p := &scriptProgram{code: code, compat: compat, xml: strings.Contains(body, "DOMParser") || strings.Contains(body, "XMLSerializer")}
+	if moduleID == "" {
+		p.storageScope = scriptStorageScope(source)
+	} else {
+		p.setModule(moduleID)
+	}
+	return p, nil
+}
+
+func (p *scriptProgram) setArgument(arg *string) error {
+	if arg != nil {
+		if p.compat == nil {
+			return errors.New("script-argument requires a compatible module script")
+		}
+		p.compat.Argument = *arg
+	}
+	return nil
 }
 
 // Only the bridge-owned result crosses back into Go. All access to user

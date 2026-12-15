@@ -223,6 +223,7 @@ type Metadata struct {
 	RawDstAddr net.Addr `json:"-"`
 	// Only domain rule
 	SniffHost string `json:"sniffHost"`
+	QUIC      bool   `json:"-"`
 }
 
 func (m *Metadata) RemoteAddress() string {

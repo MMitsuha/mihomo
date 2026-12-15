@@ -133,6 +133,33 @@ func (sniffer *QUICSniffer) SniffData(b []byte) (string, error) {
 	return "", ErrorUnsupportedSniffer
 }
 
+// IsQUICInitial classifies the first client datagram without enabling hostname
+// sniffing. Only the long header is examined; the packet remains untouched.
+func IsQUICInitial(b []byte) bool {
+	if len(b) < 1200 || b[0]&0xc0 != 0xc0 {
+		return false
+	}
+	version := binary.BigEndian.Uint32(b[1:5])
+	for _, s := range listQUICVersions {
+		if version != s.ver || (b[0]>>4)&3 != s.typeInitial {
+			continue
+		}
+		dcid := int(b[5])
+		if dcid < 8 || dcid > 20 || b[6+dcid] > 20 {
+			return false
+		}
+		header := buf.As(b[7+dcid+int(b[6+dcid]):])
+		token, err := quicvarint.Read(header)
+		if err != nil || token > uint64(header.Len()) {
+			return false
+		}
+		_, _ = header.ReadBytes(int(token))
+		length, err := quicvarint.Read(header)
+		return err == nil && length >= 20 && length <= uint64(header.Len())
+	}
+	return false
+}
+
 func (sniffer *QUICSniffer) WrapperSender(packetSender constant.PacketSender, replaceDomain sniffer.ReplaceDomain) constant.PacketSender {
 	return &quicPacketSender{
 		PacketSender:  packetSender,
@@ -186,6 +213,7 @@ func (q *quicPacketSender) DoSniff(metadata *constant.Metadata) error {
 	case <-q.done:
 		q.lock.RLock()
 		if r := q.result; r != "" {
+			metadata.QUIC = true
 			q.replaceDomain(metadata, r)
 		}
 		q.lock.RUnlock()

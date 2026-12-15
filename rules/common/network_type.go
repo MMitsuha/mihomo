@@ -10,6 +10,7 @@ import (
 type NetworkType struct {
 	Base
 	network C.NetWork
+	quic    bool
 	adapter string
 }
 
@@ -24,8 +25,10 @@ func NewNetworkType(network, adapter string) (*NetworkType, error) {
 		ntType.network = C.TCP
 	case "UDP":
 		ntType.network = C.UDP
+	case "QUIC":
+		ntType.network, ntType.quic = C.UDP, true
 	default:
-		return nil, fmt.Errorf("unsupported network type, only TCP/UDP")
+		return nil, fmt.Errorf("unsupported network type, only TCP/UDP/QUIC")
 	}
 
 	return &ntType, nil
@@ -36,7 +39,7 @@ func (n *NetworkType) RuleType() C.RuleType {
 }
 
 func (n *NetworkType) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
-	return n.network == metadata.NetWork, n.adapter
+	return n.network == metadata.NetWork && (!n.quic || metadata.QUIC), n.adapter
 }
 
 func (n *NetworkType) Adapter() string {
@@ -44,6 +47,9 @@ func (n *NetworkType) Adapter() string {
 }
 
 func (n *NetworkType) Payload() string {
+	if n.quic {
+		return "QUIC"
+	}
 	return n.network.String()
 }
 

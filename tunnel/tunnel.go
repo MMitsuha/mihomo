@@ -442,6 +442,9 @@ func shouldFallbackQUIC(cfg *C.MitmConfig, host string) bool {
 		return false
 	}
 	if len(cfg.Layers) > 0 {
+		if cfg.HasDomainFilter() && !cfg.ShouldHandleDomain(host) {
+			return false
+		}
 		for _, layer := range cfg.Layers {
 			if shouldFallbackQUIC(layer, host) {
 				return true
@@ -498,9 +501,12 @@ func handleUDPConn(packet C.PacketAdapter) {
 		return
 	}
 	if !loaded {
+		// Inspect before Send hands the packet buffer to the sender.
+		quic := sniffer.IsQUICInitial(packet.Data())
 		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
 			originMetadata := metadata  // save origin metadata
 			metadata = metadata.Clone() // don't modify PacketAdapter's metadata
+			metadata.QUIC = quic
 
 			if err := sender.DoSniff(metadata); err != nil {
 				log.Warnln("[UDP] DoSniff error: %s", err.Error())
@@ -725,7 +731,25 @@ func getMitmConfig(conn *N.BufferedConn, metadata *C.Metadata) (*C.MitmConfig, m
 		return nil, mitmDecisionSkip
 	}
 	if len(cfg.Layers) != 0 {
-		return selectMitmLayers(cfg.Layers, metadata, sniffMitmPrefilterHost(conn))
+		// Wildcard ports must not make unrelated, server-first protocols
+		// wait for the client's first byte when the destination is known.
+		if host := metadata.RuleHost(); cfg.AllPorts && host != "" && !slices.Contains(cfg.Ports, metadata.DstPort) &&
+			!slices.ContainsFunc(cfg.Layers, func(layer *C.MitmConfig) bool {
+				return layer.AllPorts && layer.ShouldHandle(metadata.DstPort) && layer.ShouldHandleDomain(host)
+			}) {
+			return nil, mitmDecisionSkip
+		}
+		prefilter := sniffMitmPrefilterHost(conn)
+		if cfg.HasDomainFilter() {
+			host := prefilter.host
+			if host == "" {
+				host = metadata.RuleHost()
+			}
+			if !cfg.ShouldHandleDomain(host) {
+				return nil, mitmDecisionSkip
+			}
+		}
+		return selectMitmLayers(cfg.Layers, metadata, prefilter)
 	}
 	if !cfg.HasDomainFilter() {
 		return cfg, mitmDecisionHandle
