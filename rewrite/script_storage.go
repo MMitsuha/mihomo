@@ -33,13 +33,13 @@ func scriptStorageScope(source string) string {
 type scriptStorage struct {
 	ctx      context.Context
 	scope    []byte
-	database func() *bbolt.DB
+	database func() cachefile.Database
 	writes   int
 }
 
 func installScriptStorage(ctx context.Context, vm *quickjs.Runtime, scope string) error {
 	// Opening the profile cache is unnecessary for scripts that never use storage.
-	s := &scriptStorage{ctx: ctx, scope: []byte(scope), database: func() *bbolt.DB { return cachefile.Cache().DB }}
+	s := &scriptStorage{ctx: ctx, scope: []byte(scope), database: func() cachefile.Database { return cachefile.Cache().DB }}
 	return s.install(vm)
 }
 
@@ -77,25 +77,26 @@ func (s *scriptStorage) runTransaction(writable bool, apply func(*bbolt.Tx) erro
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	tx, err := db.Begin(writable)
-	if err != nil {
+	run := db.View
+	if writable {
+		run = db.Update
+	}
+	var callbackErr error
+	err := run(func(tx *bbolt.Tx) error {
+		if callbackErr = s.ctx.Err(); callbackErr != nil {
+			return callbackErr
+		}
+		callbackErr = apply(tx)
+		if callbackErr == nil && writable {
+			// Once admitted, a durable commit may finish after the script deadline.
+			callbackErr = s.ctx.Err()
+		}
+		return callbackErr
+	})
+	if err != nil && callbackErr == nil {
 		return errScriptStorageUnavailable
 	}
-	defer tx.Rollback()
-	if err := s.ctx.Err(); err != nil {
-		return err
-	}
-	if err := apply(tx); err != nil || !writable {
-		return err
-	}
-	// Once admitted, a durable commit may finish after the script deadline.
-	if err := s.ctx.Err(); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return errScriptStorageUnavailable
-	}
-	return nil
+	return err
 }
 
 func (s *scriptStorage) install(vm *quickjs.Runtime) error {

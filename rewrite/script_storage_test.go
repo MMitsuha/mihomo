@@ -11,6 +11,7 @@ import (
 
 	quickjs "github.com/go-quickjs/go-quickjs"
 	"github.com/metacubex/bbolt"
+	"github.com/metacubex/mihomo/component/profile/cachefile"
 )
 
 func TestScriptStorageDeadlineWhileWriterIsBusy(t *testing.T) {
@@ -28,7 +29,7 @@ func TestScriptStorageDeadlineWhileWriterIsBusy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	entered := make(chan struct{})
-	s := scriptStorage{ctx: ctx, scope: []byte("busy"), database: func() *bbolt.DB {
+	s := scriptStorage{ctx: ctx, scope: []byte("busy"), database: func() cachefile.Database {
 		close(entered)
 		return db
 	}}
@@ -77,7 +78,7 @@ func TestScriptStorageLimitsBlockedCacheOpeners(t *testing.T) {
 	opened := make(chan struct{}, scriptSlotCount+1)
 	unblock := make(chan struct{})
 	defer close(unblock)
-	open := func() *bbolt.DB {
+	open := func() cachefile.Database {
 		opened <- struct{}{}
 		<-unblock
 		return nil
@@ -122,7 +123,7 @@ func TestScriptStorageDeadlineDuringCommit(t *testing.T) {
 		done := make(chan error, 1)
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer cancel()
-		s := scriptStorage{ctx: ctx, database: func() *bbolt.DB { return db }}
+		s := scriptStorage{ctx: ctx, database: func() cachefile.Database { return db }}
 		go func() {
 			done <- s.transact(true, func(tx *bbolt.Tx) error {
 				tx.OnCommit(func() {
@@ -148,7 +149,7 @@ func TestScriptStorageDeadlineDuringCommit(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
 	defer cancel()
-	s := scriptStorage{ctx: ctx, database: func() *bbolt.DB { return db }}
+	s := scriptStorage{ctx: ctx, database: func() cachefile.Database { return db }}
 	ran := make(chan struct{})
 	err := s.transact(true, func(*bbolt.Tx) error { close(ran); return nil })
 	if err != context.DeadlineExceeded {
@@ -170,11 +171,11 @@ func openStorageTestDB(t *testing.T, path string) *bbolt.DB {
 	return db
 }
 
-func storageTestVM(t *testing.T, db *bbolt.DB, source string) *quickjs.Runtime {
+func storageTestVM(t *testing.T, db cachefile.Database, source string) *quickjs.Runtime {
 	t.Helper()
 	vm := quickjs.New()
 	t.Cleanup(func() { _ = vm.Close() })
-	s := scriptStorage{ctx: t.Context(), scope: []byte(scriptStorageScope(source)), database: func() *bbolt.DB { return db }}
+	s := scriptStorage{ctx: t.Context(), scope: []byte(scriptStorageScope(source)), database: func() cachefile.Database { return db }}
 	if err := s.install(vm); err != nil {
 		t.Fatal(err)
 	}

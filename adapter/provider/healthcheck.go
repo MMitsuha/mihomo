@@ -45,7 +45,7 @@ type HealthCheckOption struct {
 
 type extraOption struct {
 	expectedStatus utils.IntRanges[uint16]
-	filters        map[string]struct{}
+	filters        map[string]*regexp2.Regexp
 }
 
 type HealthCheck struct {
@@ -127,21 +127,40 @@ func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.
 		return
 	}
 
-	option := &extraOption{filters: map[string]struct{}{}, expectedStatus: expectedStatus}
+	option := &extraOption{filters: map[string]*regexp2.Regexp{}, expectedStatus: expectedStatus}
 	splitAndAddFiltersToExtra(filter, option)
 	hc.extra[url] = option
 }
 
 func splitAndAddFiltersToExtra(filter string, option *extraOption) {
-	filter = strings.TrimSpace(filter)
-	if len(filter) != 0 {
-		for _, regex := range strings.Split(filter, "`") {
-			regex = strings.TrimSpace(regex)
-			if len(regex) != 0 {
-				option.filters[regex] = struct{}{}
+	// Compile independently. Joining different groups' patterns changes
+	// capture numbering and can leak inline flags between alternatives.
+	for part := range strings.SplitSeq(filter, "`") {
+		pattern := strings.TrimSpace(part)
+		if pattern == "" {
+			continue
+		}
+		if _, ok := option.filters[pattern]; ok {
+			continue
+		}
+		re, err := regexp2.Compile(pattern, regexp2.None)
+		if err != nil {
+			log.Warnln("[HealthCheck] invalid provider filter: %v", err)
+		}
+		// Retain a failed pattern as a non-match, not a wildcard.
+		option.filters[pattern] = re
+	}
+}
+
+func (opt *extraOption) matches(name string) bool {
+	for _, re := range opt.filters {
+		if re != nil {
+			if matched, _ := re.MatchString(name); matched {
+				return true
 			}
 		}
 	}
+	return len(opt.filters) == 0
 }
 
 func (hc *HealthCheck) auto() bool {
@@ -206,18 +225,9 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 		return
 	}
 
-	var filterReg *regexp2.Regexp
 	var expectedStatus utils.IntRanges[uint16]
 	if option != nil {
 		expectedStatus = option.expectedStatus
-		if len(option.filters) != 0 {
-			filters := make([]string, 0, len(option.filters))
-			for filter := range option.filters {
-				filters = append(filters, filter)
-			}
-
-			filterReg = regexp2.MustCompile(strings.Join(filters, "|"), regexp2.None)
-		}
 	}
 
 	for _, proxy := range hc.proxies {
@@ -225,10 +235,8 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 			return
 		}
 		// skip proxies that do not require health check
-		if filterReg != nil {
-			if match, _ := filterReg.MatchString(proxy.Name()); !match {
-				continue
-			}
+		if option != nil && !option.matches(proxy.Name()) {
+			continue
 		}
 
 		p := proxy

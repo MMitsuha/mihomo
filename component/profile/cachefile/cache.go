@@ -13,7 +13,7 @@ import (
 )
 
 var (
-	initOnce     sync.Once
+	cacheMu      sync.Mutex
 	fileMode     os.FileMode = 0o666
 	defaultCache *CacheFile
 
@@ -25,9 +25,18 @@ var (
 	bucketStorage          = []byte("storage")
 )
 
-// CacheFile store and update the cache file
+// Database scopes access to a transaction. Embedded clients can release
+// the underlying bbolt file between transactions when suspended.
+type Database interface {
+	View(func(*bbolt.Tx) error) error
+	Update(func(*bbolt.Tx) error) error
+	Batch(func(*bbolt.Tx) error) error
+	Path() string
+	Close() error
+}
+
 type CacheFile struct {
-	DB *bbolt.DB
+	DB Database
 }
 
 func (c *CacheFile) SetSelected(group, selected string) {
@@ -74,6 +83,9 @@ func (c *CacheFile) SelectedMap() map[string]string {
 }
 
 func (c *CacheFile) Close() error {
+	if c.DB == nil {
+		return nil
+	}
 	return c.DB.Close()
 }
 
@@ -93,14 +105,25 @@ func initCache() {
 		log.Warnln("[CacheFile] can't open cache file: %s", err.Error())
 	}
 
-	defaultCache = &CacheFile{
-		DB: db,
+	defaultCache = &CacheFile{}
+	if db != nil {
+		defaultCache.DB = db
 	}
 }
 
-// Cache return singleton of CacheFile
-func Cache() *CacheFile {
-	initOnce.Do(initCache)
+// SetCache installs a session without mutating the handle held by a
+// previous fake-IP pool. The caller owns closing the previous session.
+func SetCache(cache *CacheFile) {
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	defaultCache = cache
+}
 
+func Cache() *CacheFile {
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	if defaultCache == nil {
+		initCache()
+	}
 	return defaultCache
 }
