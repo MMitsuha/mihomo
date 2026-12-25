@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
@@ -49,6 +50,7 @@ type baseProvider struct {
 	proxies     []C.Proxy
 	healthCheck *HealthCheck
 	version     uint32
+	initialOnce sync.Once
 }
 
 func (bp *baseProvider) Name() string {
@@ -62,9 +64,12 @@ func (bp *baseProvider) Version() uint32 {
 }
 
 func (bp *baseProvider) Initial() error {
-	if bp.healthCheck.auto() {
-		go bp.healthCheck.process()
-	}
+	bp.initialOnce.Do(func() {
+		if bp.healthCheck.auto() {
+			bp.healthCheck.markInitialPending()
+			go bp.healthCheck.process()
+		}
+	})
 	return nil
 }
 
@@ -110,7 +115,7 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	bp.proxies = proxies
 	bp.version += 1
 	bp.healthCheck.setProxies(proxies)
-	if bp.healthCheck.auto() {
+	if bp.healthCheck.auto() && !bp.healthCheck.isInitialPending() {
 		bp.healthCheck.startBackgroundCheck()
 	}
 }
@@ -128,7 +133,11 @@ type ProxySetProvider struct {
 type proxySetProvider struct {
 	baseProvider
 	*resource.Fetcher[[]C.Proxy]
-	subscriptionInfo *SubscriptionInfo
+	subscriptionInfo atomic.Pointer[SubscriptionInfo]
+
+	lateLoadMu sync.Mutex
+	hasFetched bool
+	onLateLoad func()
 }
 
 func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
@@ -140,7 +149,7 @@ func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
 		TestUrl:          pp.healthCheck.url,
 		ExpectedStatus:   pp.healthCheck.expectedStatus.String(),
 		UpdatedAt:        pp.UpdatedAt(),
-		SubscriptionInfo: pp.subscriptionInfo,
+		SubscriptionInfo: pp.subscriptionInfo.Load(),
 	})
 }
 
@@ -154,18 +163,72 @@ func (pp *proxySetProvider) Update() error {
 }
 
 func (pp *proxySetProvider) Initial() error {
-	if err := pp.baseProvider.Initial(); err != nil {
+	loaded, err := pp.InitialLocal()
+	if err != nil || loaded {
 		return err
 	}
-	_, err := pp.Fetcher.Initial()
+	return pp.InitialRemote()
+}
+
+func (pp *proxySetProvider) InitialLocal() (bool, error) {
+	if err := pp.baseProvider.Initial(); err != nil {
+		return false, err
+	}
+	_, loaded, err := pp.Fetcher.InitialLocal()
+	if err != nil {
+		return false, err
+	}
+	if !loaded {
+		return false, nil
+	}
+	pp.finishInitialLoad()
+	return true, nil
+}
+
+func (pp *proxySetProvider) InitialRemote() error {
+	_, err := pp.Fetcher.InitialRemote()
 	if err != nil {
 		return err
 	}
-	if subscriptionInfo := cachefile.Cache().GetSubscriptionInfo(pp.Name()); subscriptionInfo != "" {
-		pp.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
+	pp.finishInitialLoad()
+	return nil
+}
+
+func (pp *proxySetProvider) finishInitialLoad() {
+	if pp.subscriptionInfo.Load() == nil {
+		if subscriptionInfo := cachefile.Cache().GetSubscriptionInfo(pp.Name()); subscriptionInfo != "" {
+			pp.subscriptionInfo.Store(NewSubscriptionInfo(subscriptionInfo))
+		}
 	}
 	pp.closeAllConnections()
-	return nil
+}
+
+func (pp *proxySetProvider) onProxiesFetched(proxies []C.Proxy) {
+	pp.setProxies(proxies)
+	pp.lateLoadMu.Lock()
+	pp.hasFetched = true
+	fn := pp.onLateLoad
+	pp.onLateLoad = nil
+	pp.lateLoadMu.Unlock()
+	if fn != nil {
+		go fn()
+	}
+}
+
+// SetOnFirstLoad registers a one-shot callback invoked when proxies arrive
+// from a background fetch/retry. If proxies have already been fetched, fn is
+// invoked asynchronously immediately.
+func (pp *proxySetProvider) SetOnFirstLoad(fn func()) {
+	pp.lateLoadMu.Lock()
+	if pp.hasFetched {
+		pp.lateLoadMu.Unlock()
+		if fn != nil {
+			go fn()
+		}
+		return
+	}
+	pp.onLateLoad = fn
+	pp.lateLoadMu.Unlock()
 }
 
 func (pp *proxySetProvider) closeAllConnections() {
@@ -207,13 +270,13 @@ func newProxySetProvider(name string, interval time.Duration, payload []map[stri
 		hc.setProxies(proxies)
 	}
 
-	fetcher := resource.NewFetcher[[]C.Proxy](name, interval, vehicle, nil, parser, pd.setProxies)
+	fetcher := resource.NewFetcher[[]C.Proxy](name, interval, vehicle, nil, parser, pd.onProxiesFetched)
 	pd.Fetcher = fetcher
 	if httpVehicle, ok := vehicle.(*resource.HTTPVehicle); ok {
 		httpVehicle.SetInRead(func(resp *http.Response) {
 			if subscriptionInfo := resp.Header.Get("subscription-userinfo"); subscriptionInfo != "" {
 				cachefile.Cache().SetSubscriptionInfo(name, subscriptionInfo)
-				pd.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
+				pd.subscriptionInfo.Store(NewSubscriptionInfo(subscriptionInfo))
 			}
 		})
 	}

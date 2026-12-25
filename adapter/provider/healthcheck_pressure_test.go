@@ -70,10 +70,11 @@ func TestManualCheckCompletesWhenPressureInterruptsBackgroundRound(t *testing.T)
 	for i := range proxies {
 		proxies[i] = adapter.NewProxy(outbound.NewDirect())
 	}
+	inFlightLimit := backgroundCheckConcurrency()
 	p := baseProvider{healthCheck: NewHealthCheck(proxies, server.URL, 5000, 3600, false, nil)}
 	defer p.Close()
 	require.NoError(t, p.Initial())
-	require.Eventually(t, func() bool { return requests.Load() == 10 }, 3*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return requests.Load() == int32(inFlightLimit) }, 3*time.Second, time.Millisecond)
 	memorypressure.SetLevel(1)
 
 	manualDone := make(chan struct{})
@@ -87,6 +88,6 @@ func TestManualCheckCompletesWhenPressureInterruptsBackgroundRound(t *testing.T)
 	case <-time.After(5 * time.Second):
 		t.Fatal("manual check did not finish")
 	}
-	// The first ten background probes finish. The manual round covers all 24.
-	require.EqualValues(t, 34, requests.Load())
+	// The first wave of background probes finishes. The manual round covers all 24.
+	require.EqualValues(t, inFlightLimit+len(proxies), requests.Load())
 }

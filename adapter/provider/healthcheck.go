@@ -6,16 +6,90 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/memorypressure"
 	"github.com/metacubex/mihomo/common/singledo"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/dlclark/regexp2"
 	"golang.org/x/sync/errgroup"
 )
+
+const (
+	defaultCheckConcurrency   = 10
+	lowMemoryCheckConcurrency = 4
+	recentDelayDedupWindow    = 10 * time.Second
+)
+
+// initialCheckDelay staggers the first background health check round after
+// process() starts so startup avoids launching a handshake storm mid-ApplyConfig.
+var initialCheckDelay = 1500 * time.Millisecond
+
+// backgroundCheckSem bounds total concurrent background URLTest probes across
+// all providers and groups under with_low_memory.
+var backgroundCheckSem = make(chan struct{}, lowMemoryCheckConcurrency)
+
+type inFlightProbeKey struct {
+	proxy *adapter.Proxy
+	url   string
+}
+
+var (
+	backgroundInFlightMu sync.Mutex
+	backgroundInFlight   = make(map[inFlightProbeKey]struct{})
+)
+
+func backgroundCheckConcurrency() int {
+	if features.WithLowMemory {
+		return lowMemoryCheckConcurrency
+	}
+	return defaultCheckConcurrency
+}
+
+type delayHistoryForTestURL interface {
+	DelayHistoryForTestUrl(url string) []C.DelayHistory
+}
+
+func hasRecentDelay(p C.Proxy, url string, window time.Duration) bool {
+	if window <= 0 {
+		return false
+	}
+	var histories []C.DelayHistory
+	if h, ok := p.(delayHistoryForTestURL); ok {
+		histories = h.DelayHistoryForTestUrl(url)
+	} else if extra := p.ExtraDelayHistories(); extra != nil {
+		histories = extra[url].History
+	}
+	if len(histories) == 0 {
+		return false
+	}
+	last := histories[len(histories)-1]
+	return !last.Time.IsZero() && time.Since(last.Time) < window
+}
+
+func claimBackgroundProbe(p C.Proxy, url string) (release func(), claimed bool) {
+	ap, ok := p.(*adapter.Proxy)
+	if !ok {
+		return func() {}, true
+	}
+	key := inFlightProbeKey{proxy: ap, url: url}
+	backgroundInFlightMu.Lock()
+	if _, exists := backgroundInFlight[key]; exists {
+		backgroundInFlightMu.Unlock()
+		return nil, false
+	}
+	backgroundInFlight[key] = struct{}{}
+	backgroundInFlightMu.Unlock()
+	return func() {
+		backgroundInFlightMu.Lock()
+		delete(backgroundInFlight, key)
+		backgroundInFlightMu.Unlock()
+	}, true
+}
 
 // autoLatencyTestEnabled gates the latency checks mihomo starts on its
 // own: the background round that runs when a provider or a compatible
@@ -59,20 +133,47 @@ type HealthCheck struct {
 	lazy           bool
 	expectedStatus utils.IntRanges[uint16]
 	lastTouch      atomic.TypedValue[time.Time]
+	initialPending atomic.Bool
 	singleDo       *singledo.Single[bool]
 	timeout        time.Duration
 }
 
+func (hc *HealthCheck) markInitialPending() {
+	hc.initialPending.Store(true)
+}
+
+func (hc *HealthCheck) isInitialPending() bool {
+	return hc.initialPending.Load()
+}
+
 func (hc *HealthCheck) startBackgroundCheck() {
-	if !autoLatencyTestEnabled.Load() || memorypressure.BackgroundPaused() {
+	if hc.ctx.Err() != nil || !autoLatencyTestEnabled.Load() || memorypressure.BackgroundPaused() {
 		return
 	}
 	go hc.check(true)
 }
 
 func (hc *HealthCheck) process() {
-	ticker := time.NewTicker(hc.interval)
+	delay := initialCheckDelay
+	if hc.interval > 0 && hc.interval < delay {
+		delay = hc.interval
+	}
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-hc.ctx.Done():
+			timer.Stop()
+			hc.initialPending.Store(false)
+			return
+		}
+		timer.Stop()
+	}
+	hc.initialPending.Store(false)
 	hc.startBackgroundCheck()
+
+	ticker := time.NewTicker(hc.interval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
@@ -87,14 +188,36 @@ func (hc *HealthCheck) process() {
 				log.Debugln("Skip once health check because we are lazy")
 			}
 		case <-hc.ctx.Done():
-			ticker.Stop()
 			return
 		}
 	}
 }
 
 func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+	hc.mu.Lock()
 	hc.proxies = proxies
+	hc.mu.Unlock()
+	hc.singleDo.Reset()
+}
+
+func (hc *HealthCheck) snapshot() (proxies []C.Proxy, extras map[string]*extraOption) {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	proxies = hc.proxies
+	if len(hc.extra) > 0 {
+		extras = make(map[string]*extraOption, len(hc.extra))
+		for url, opt := range hc.extra {
+			filters := make(map[string]*regexp2.Regexp, len(opt.filters))
+			for k, v := range opt.filters {
+				filters[k] = v
+			}
+			extras[url] = &extraOption{
+				expectedStatus: opt.expectedStatus,
+				filters:        filters,
+			}
+		}
+	}
+	return proxies, extras
 }
 
 func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
@@ -172,13 +295,25 @@ func (hc *HealthCheck) touch() {
 }
 
 func (hc *HealthCheck) check(background bool) {
-	if len(hc.proxies) == 0 || (background && memorypressure.BackgroundPaused()) {
+	if hc.ctx.Err() != nil {
+		return
+	}
+	proxies, _ := hc.snapshot()
+	if len(proxies) == 0 || (background && memorypressure.BackgroundPaused()) {
 		return
 	}
 
 	run := func() (bool, error) {
+		proxies, extras := hc.snapshot()
+		if len(proxies) == 0 {
+			return true, nil
+		}
 		var interrupted atomic.Bool
 		skip := func() bool {
+			if hc.ctx.Err() != nil {
+				interrupted.Store(true)
+				return true
+			}
 			if background && memorypressure.BackgroundPaused() {
 				interrupted.Store(true)
 				return true
@@ -188,17 +323,19 @@ func (hc *HealthCheck) check(background bool) {
 		id := utils.NewUUIDV4().String()
 		log.Debugln("Start New Health Checking {%s}", id)
 		b := new(errgroup.Group)
-		b.SetLimit(10)
+		if background {
+			b.SetLimit(backgroundCheckConcurrency())
+		} else {
+			b.SetLimit(defaultCheckConcurrency)
+		}
 
 		// execute default health check
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, hc.url, id, option, skip)
+		hc.execute(b, proxies, hc.url, id, option, background, skip)
 
 		// execute extra health check
-		if len(hc.extra) != 0 {
-			for url, option := range hc.extra {
-				hc.execute(b, url, id, option, skip)
-			}
+		for url, option := range extras {
+			hc.execute(b, proxies, url, id, option, background, skip)
 		}
 		_ = b.Wait()
 		log.Debugln("Finish A Health Checking {%s}", id)
@@ -212,13 +349,13 @@ func (hc *HealthCheck) check(background bool) {
 	}
 	for {
 		complete, _, _ := hc.singleDo.Do(run)
-		if complete || background {
+		if complete || background || hc.ctx.Err() != nil {
 			return
 		}
 	}
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption, skip func() bool) {
+func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid string, option *extraOption, background bool, skip func() bool) {
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -230,12 +367,15 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 		expectedStatus = option.expectedStatus
 	}
 
-	for _, proxy := range hc.proxies {
+	for _, proxy := range proxies {
 		if skip() {
 			return
 		}
 		// skip proxies that do not require health check
 		if option != nil && !option.matches(proxy.Name()) {
+			continue
+		}
+		if background && hasRecentDelay(proxy, url, recentDelayDedupWindow) {
 			continue
 		}
 
@@ -244,6 +384,30 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 			// Go may have blocked waiting for a slot in the group.
 			if skip() {
 				return nil
+			}
+			if background {
+				if hasRecentDelay(p, url, recentDelayDedupWindow) {
+					return nil
+				}
+				if features.WithLowMemory {
+					select {
+					case backgroundCheckSem <- struct{}{}:
+						defer func() { <-backgroundCheckSem }()
+					case <-hc.ctx.Done():
+						return nil
+					}
+					if skip() || hasRecentDelay(p, url, recentDelayDedupWindow) {
+						return nil
+					}
+				}
+				release, claimed := claimBackgroundProbe(p, url)
+				if !claimed {
+					return nil
+				}
+				defer release()
+				if hasRecentDelay(p, url, recentDelayDedupWindow) {
+					return nil
+				}
 			}
 			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
 			defer cancel()

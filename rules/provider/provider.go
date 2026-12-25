@@ -7,6 +7,7 @@ import (
 	"io"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/pool"
@@ -17,10 +18,25 @@ import (
 	"github.com/metacubex/mihomo/rules/common"
 )
 
-var tunnel P.Tunnel
+type tunnelHolder struct {
+	tunnel P.Tunnel
+}
+
+var tunnel atomic.Pointer[tunnelHolder]
 
 func SetTunnel(t P.Tunnel) {
-	tunnel = t
+	if t == nil {
+		tunnel.Store(nil)
+		return
+	}
+	tunnel.Store(&tunnelHolder{tunnel: t})
+}
+
+func getTunnel() P.Tunnel {
+	if h := tunnel.Load(); h != nil {
+		return h.tunnel
+	}
+	return nil
 }
 
 type RulePayload struct {
@@ -59,9 +75,28 @@ type mrsRuleStrategy interface {
 	DumpMrs(f func(key string) bool)
 }
 
+type ruleStrategyHolder struct {
+	strategy ruleStrategy
+}
+
 type baseProvider struct {
 	behavior P.RuleBehavior
-	strategy ruleStrategy
+	strategy atomic.Pointer[ruleStrategyHolder]
+}
+
+func (bp *baseProvider) loadStrategy() ruleStrategy {
+	if h := bp.strategy.Load(); h != nil {
+		return h.strategy
+	}
+	return nil
+}
+
+func (bp *baseProvider) storeStrategy(strategy ruleStrategy) {
+	if strategy == nil {
+		bp.strategy.Store(nil)
+		return
+	}
+	bp.strategy.Store(&ruleStrategyHolder{strategy: strategy})
 }
 
 func (bp *baseProvider) Type() P.ProviderType {
@@ -73,15 +108,20 @@ func (bp *baseProvider) Behavior() P.RuleBehavior {
 }
 
 func (bp *baseProvider) Count() int {
-	return bp.strategy.Count()
+	strategy := bp.loadStrategy()
+	if strategy == nil {
+		return 0
+	}
+	return strategy.Count()
 }
 
 func (bp *baseProvider) Match(metadata *C.Metadata, helper C.RuleMatchHelper) bool {
-	return bp.strategy != nil && bp.strategy.Match(metadata, helper)
+	strategy := bp.loadStrategy()
+	return strategy != nil && strategy.Match(metadata, helper)
 }
 
 func (bp *baseProvider) Strategy() any {
-	return bp.strategy
+	return bp.loadStrategy()
 }
 
 type ruleSetProvider struct {
@@ -99,6 +139,16 @@ func (rp *ruleSetProvider) Initial() error {
 	return err
 }
 
+func (rp *ruleSetProvider) InitialLocal() (bool, error) {
+	_, loaded, err := rp.Fetcher.InitialLocal()
+	return loaded, err
+}
+
+func (rp *ruleSetProvider) InitialRemote() error {
+	_, err := rp.Fetcher.InitialRemote()
+	return err
+}
+
 func (rp *ruleSetProvider) Update() error {
 	_, _, err := rp.Fetcher.Update()
 	return err
@@ -110,7 +160,7 @@ func (rp *ruleSetProvider) MarshalJSON() ([]byte, error) {
 			Behavior:    rp.behavior.String(),
 			Format:      rp.format.String(),
 			Name:        rp.Fetcher.Name(),
-			RuleCount:   rp.strategy.Count(),
+			RuleCount:   rp.Count(),
 			Type:        rp.Type().String(),
 			UpdatedAt:   rp.UpdatedAt(),
 			VehicleType: rp.VehicleType().String(),
@@ -131,14 +181,17 @@ func NewRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleForma
 	}
 
 	onUpdate := func(strategy ruleStrategy) {
-		rp.strategy = strategy
-		tunnel.RuleUpdateCallback().Emit(rp)
+		rp.storeStrategy(strategy)
+		if t := getTunnel(); t != nil {
+			t.RuleUpdateCallback().Emit(rp)
+		}
 	}
 
-	rp.strategy = newStrategy(behavior, parse)
+	initialStrategy := newStrategy(behavior, parse)
 	if len(payload) > 0 { // using as fallback rules
-		rp.strategy = rulesParseInline(payload, rp.strategy)
+		initialStrategy = rulesParseInline(payload, initialStrategy)
 	}
+	rp.storeStrategy(initialStrategy)
 	rp.Fetcher = resource.NewFetcher(name, interval, vehicle, bundleFile, func(bytes []byte) (ruleStrategy, error) {
 		return rulesParse(bytes, newStrategy(behavior, parse), format)
 	}, onUpdate)
@@ -311,7 +364,7 @@ func (i *inlineProvider) MarshalJSON() ([]byte, error) {
 		providerForApi{
 			Behavior:    i.behavior.String(),
 			Name:        i.Name(),
-			RuleCount:   i.strategy.Count(),
+			RuleCount:   i.Count(),
 			Type:        i.Type().String(),
 			VehicleType: i.VehicleType().String(),
 			UpdatedAt:   i.updateAt,
@@ -323,13 +376,12 @@ func NewInlineProvider(name string, behavior P.RuleBehavior, payload []string, p
 	ip := &inlineProvider{
 		baseProvider: baseProvider{
 			behavior: behavior,
-			strategy: newStrategy(behavior, parse),
 		},
 		payload:  payload,
 		name:     name,
 		updateAt: time.Now(),
 	}
-	ip.strategy = rulesParseInline(payload, ip.strategy)
+	ip.storeStrategy(rulesParseInline(payload, newStrategy(behavior, parse)))
 
 	wrapper := &InlineProvider{
 		ip,

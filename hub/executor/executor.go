@@ -1,13 +1,18 @@
 package executor
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
+	"reflect"
 	"runtime"
+	runtimeDebug "runtime/debug"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	_ "unsafe"
 
@@ -44,7 +49,26 @@ import (
 	"github.com/metacubex/mihomo/tunnel"
 )
 
-var mux sync.Mutex
+const (
+	remoteProviderConcurrency = 3
+)
+
+var (
+	mux           sync.Mutex
+	sessionCancel context.CancelFunc
+	sessionID     uint64
+
+	proxyStartupWaitBudget = 6 * time.Second
+)
+
+type deferredInitialProvider interface {
+	InitialLocal() (loaded bool, err error)
+	InitialRemote() error
+}
+
+type onFirstProxiesLoadedProvider interface {
+	SetOnFirstLoad(fn func())
+}
 
 func readConfig(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -86,6 +110,14 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 func ApplyConfig(cfg *config.Config, force bool) {
 	mux.Lock()
 	defer mux.Unlock()
+	if sessionCancel != nil {
+		sessionCancel()
+	}
+	sessionID++
+	currentSessionID := sessionID
+	var sessionCtx context.Context
+	sessionCtx, sessionCancel = context.WithCancel(context.Background())
+
 	log.SetLevel(cfg.General.LogLevel)
 
 	scriptjob.Active.Replace(nil)
@@ -118,11 +150,12 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	tunnel.OnInnerLoading()
 
 	initInnerTcp()
-	loadProvider(cfg.Providers)
+	loadProxyProviders(sessionCtx, currentSessionID, cfg)
 	updateProfile(cfg)
-	loadProvider(cfg.RuleProviders)
-	runtime.GC()
+	pendingRules := loadRuleProviders(cfg.RuleProviders)
+	runtimeDebug.FreeOSMemory()
 	tunnel.OnRunning()
+	startDeferredRuleProviders(sessionCtx, pendingRules)
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
@@ -327,53 +360,230 @@ func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 	resolver.DefaultHosts = resolver.NewHosts(tree)
 }
 
+func providerIdentity(pv any) (uintptr, bool) {
+	if pv == nil {
+		return 0, false
+	}
+	v := reflect.ValueOf(pv)
+	if v.Kind() == reflect.Pointer {
+		return v.Pointer(), true
+	}
+	return 0, false
+}
+
+func closeProviders[T P.Provider](oldProviders, keep map[string]T) {
+	if len(oldProviders) == 0 {
+		return
+	}
+	var kept map[uintptr]struct{}
+	if len(keep) > 0 {
+		kept = make(map[uintptr]struct{}, len(keep))
+		for _, pv := range keep {
+			if ptr, ok := providerIdentity(pv); ok {
+				kept[ptr] = struct{}{}
+			}
+		}
+	}
+	for _, pv := range oldProviders {
+		if kept != nil {
+			if ptr, ok := providerIdentity(pv); ok {
+				if _, ok := kept[ptr]; ok {
+					continue
+				}
+			}
+		}
+		if closer, ok := any(pv).(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+}
+
 func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
-	tunnel.UpdateProxies(proxies, providers)
+	_, oldProviders := tunnel.UpdateProxies(proxies, providers)
+	closeProviders(oldProviders, providers)
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
-	tunnel.UpdateRules(rules, subRules, ruleProviders)
+	_, _, oldRuleProviders := tunnel.UpdateRules(rules, subRules, ruleProviders)
+	closeProviders(oldRuleProviders, ruleProviders)
 }
 
 func updateMitm(mitm *C.MitmConfig) {
 	tunnel.UpdateMitm(mitm)
 }
 
-func loadProvider[T P.Provider](providers map[string]T) {
-	load := func(pv T) {
-		name := pv.Name()
-		if pv.VehicleType() == P.Compatible {
-			log.Infoln("Start initial compatible provider %s", name)
-		} else {
-			log.Infoln("Start initial provider %s", name)
-		}
-
-		if err := pv.Initial(); err != nil {
-			switch pv.Type() {
-			case P.Proxy:
-				{
-					log.Errorln("initial proxy provider %s error: %v", name, err)
-				}
-			case P.Rule:
-				{
-					log.Errorln("initial rule provider %s error: %v", name, err)
-				}
-			}
-		}
+func logProviderStart[T P.Provider](pv T) {
+	if pv.VehicleType() == P.Compatible {
+		log.Infoln("Start initial compatible provider %s", pv.Name())
+	} else {
+		log.Infoln("Start initial provider %s", pv.Name())
 	}
+}
 
-	wg := sync.WaitGroup{}
-	ch := make(chan struct{}, concurrentCount)
+func logProviderError[T P.Provider](pv T, err error) {
+	switch pv.Type() {
+	case P.Proxy:
+		log.Errorln("initial proxy provider %s error: %v", pv.Name(), err)
+	case P.Rule:
+		log.Errorln("initial rule provider %s error: %v", pv.Name(), err)
+	}
+}
+
+func loadLocalProviders[T P.Provider](providers map[string]T) []T {
+	var (
+		pendingMu sync.Mutex
+		pending   []T
+		wg        sync.WaitGroup
+		ch        = make(chan struct{}, concurrentCount)
+	)
 	for _, pv := range providers {
 		pv := pv
 		wg.Add(1)
 		ch <- struct{}{}
 		go func() {
 			defer func() { <-ch; wg.Done() }()
-			load(pv)
+			logProviderStart(pv)
+			if dp, ok := any(pv).(deferredInitialProvider); ok {
+				loaded, err := dp.InitialLocal()
+				if err != nil {
+					logProviderError(pv, err)
+					return
+				}
+				if !loaded {
+					pendingMu.Lock()
+					pending = append(pending, pv)
+					pendingMu.Unlock()
+				}
+				return
+			}
+			if err := pv.Initial(); err != nil {
+				logProviderError(pv, err)
+			}
 		}()
 	}
 	wg.Wait()
+	return pending
+}
+
+func loadProxyProviders(sessionCtx context.Context, currentSessionID uint64, cfg *config.Config) {
+	pending := loadLocalProviders(cfg.Providers)
+	if len(pending) == 0 {
+		return
+	}
+
+	var latePatch atomic.Bool
+	allDone := make(chan struct{})
+	reapplySelected := func() {
+		if !profile.StoreSelected.Load() {
+			return
+		}
+		mux.Lock()
+		defer mux.Unlock()
+		if sessionID != currentSessionID || sessionCtx.Err() != nil {
+			return
+		}
+		patchSelectGroup(cfg.Proxies)
+	}
+
+	go func() {
+		defer close(allDone)
+		sem := make(chan struct{}, remoteProviderConcurrency)
+		var wg sync.WaitGroup
+	loop:
+		for _, pv := range pending {
+			select {
+			case <-sessionCtx.Done():
+				break loop
+			case sem <- struct{}{}:
+			}
+			if sessionCtx.Err() != nil {
+				<-sem
+				break loop
+			}
+			pv := pv
+			wg.Add(1)
+			go func() {
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+				if sessionCtx.Err() != nil {
+					return
+				}
+				dp := any(pv).(deferredInitialProvider)
+				if err := dp.InitialRemote(); err != nil {
+					if sessionCtx.Err() == nil {
+						logProviderError(pv, err)
+						if hook, ok := any(pv).(onFirstProxiesLoadedProvider); ok {
+							hook.SetOnFirstLoad(func() {
+								go reapplySelected()
+							})
+						}
+					}
+					return
+				}
+				if latePatch.Load() {
+					reapplySelected()
+				}
+			}()
+		}
+		wg.Wait()
+	}()
+
+	if proxyStartupWaitBudget > 0 {
+		timer := time.NewTimer(proxyStartupWaitBudget)
+		select {
+		case <-allDone:
+			timer.Stop()
+		case <-timer.C:
+			log.Warnln("[Provider] proxy provider startup wait budget (%s) exceeded, continuing remaining downloads in background", proxyStartupWaitBudget)
+		case <-sessionCtx.Done():
+			timer.Stop()
+		}
+	}
+	latePatch.Store(true)
+}
+
+func loadRuleProviders(providers map[string]P.RuleProvider) []P.RuleProvider {
+	return loadLocalProviders(providers)
+}
+
+func startDeferredRuleProviders(ctx context.Context, providers []P.RuleProvider) {
+	if len(providers) == 0 {
+		return
+	}
+	go func() {
+		sem := make(chan struct{}, remoteProviderConcurrency)
+		var wg sync.WaitGroup
+	loop:
+		for _, pv := range providers {
+			select {
+			case <-ctx.Done():
+				break loop
+			case sem <- struct{}{}:
+			}
+			if ctx.Err() != nil {
+				<-sem
+				break loop
+			}
+			pv := pv
+			wg.Add(1)
+			go func() {
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+				if ctx.Err() != nil {
+					return
+				}
+				dp := any(pv).(deferredInitialProvider)
+				if err := dp.InitialRemote(); err != nil && ctx.Err() == nil {
+					logProviderError(pv, err)
+				}
+			}()
+		}
+		wg.Wait()
+	}()
 }
 
 func updateSniffer(snifferConfig *sniffer.Config) {
@@ -556,6 +766,15 @@ func updateIPTables(cfg *config.Config) {
 func Shutdown() {
 	mux.Lock()
 	defer mux.Unlock()
+	if sessionCancel != nil {
+		sessionCancel()
+		sessionCancel = nil
+	}
+	sessionID++
+	_, oldProviders := tunnel.UpdateProxies(map[string]C.Proxy{}, map[string]P.ProxyProvider{})
+	closeProviders(oldProviders, nil)
+	_, _, oldRuleProviders := tunnel.UpdateRules(nil, nil, map[string]P.RuleProvider{})
+	closeProviders(oldRuleProviders, nil)
 	scriptjob.Active.Replace(nil)
 	rewrite.SetScriptPolicy(nil)
 	rewrite.SetScriptProxy(nil)
