@@ -180,6 +180,7 @@ func initInnerTcp() {
 
 func GetGeneral() *config.General {
 	ports := listener.GetPorts()
+	allowed, disallowed, skipAuth := inbound.AddressPrefixes()
 	var authenticator []string
 	if auth := authStore.Default.Authenticator(); auth != nil {
 		authenticator = auth.Users()
@@ -197,9 +198,9 @@ func GetGeneral() *config.General {
 			ShadowSocksConfig: ports.ShadowSocksConfig,
 			VmessConfig:       ports.VmessConfig,
 			Authentication:    authenticator,
-			SkipAuthPrefixes:  inbound.SkipAuthPrefixes(),
-			LanAllowedIPs:     inbound.AllowedIPs(),
-			LanDisAllowedIPs:  inbound.DisAllowedIPs(),
+			SkipAuthPrefixes:  skipAuth,
+			LanAllowedIPs:     allowed,
+			LanDisAllowedIPs:  disallowed,
 			AllowLan:          listener.AllowLan(),
 			BindAddress:       listener.BindAddress(),
 			InboundTfo:        inbound.Tfo(),
@@ -243,9 +244,7 @@ func updateListeners(general *config.General, listeners map[string]C.InboundList
 
 	allowLan := general.AllowLan
 	listener.SetAllowLan(allowLan)
-	inbound.SetSkipAuthPrefixes(general.SkipAuthPrefixes)
-	inbound.SetAllowedIPs(general.LanAllowedIPs)
-	inbound.SetDisAllowedIPs(general.LanDisAllowedIPs)
+	inbound.UpdateAddressPrefixes(&general.LanAllowedIPs, &general.LanDisAllowedIPs, &general.SkipAuthPrefixes)
 
 	bindAddress := general.BindAddress
 	listener.SetBindAddress(bindAddress)

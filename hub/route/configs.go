@@ -347,17 +347,7 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 		listener.SetAllowLan(*general.AllowLan)
 	}
 
-	if general.SkipAuthPrefixes != nil {
-		inbound.SetSkipAuthPrefixes(*general.SkipAuthPrefixes)
-	}
-
-	if general.LanAllowedIPs != nil {
-		inbound.SetAllowedIPs(*general.LanAllowedIPs)
-	}
-
-	if general.LanDisAllowedIPs != nil {
-		inbound.SetDisAllowedIPs(*general.LanDisAllowedIPs)
-	}
+	inbound.UpdateAddressPrefixes(general.LanAllowedIPs, general.LanDisAllowedIPs, general.SkipAuthPrefixes)
 
 	if general.BindAddress != nil {
 		listener.SetBindAddress(*general.BindAddress)
